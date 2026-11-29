@@ -24,6 +24,9 @@
 #include <builtinFonts/all.h>
 #include <esp_heap_caps.h>
 #include <esp_wifi.h>
+#ifdef CROSSPOINT_DIAG_ESPNOW
+#include <esp_now.h>
+#endif
 #include <time.h>
 
 #include <atomic>
@@ -1047,6 +1050,33 @@ void loop() {
         logSerial.write(buf, bufferSize);
         logSerial.printf("SCREENSHOT_END\n");
       }
+#ifdef CROSSPOINT_DIAG_ESPNOW
+      // CrossPoint KO Dual diagnostics (env:x4-diag only): measure what the ESP-NOW radio costs in heap,
+      // e.g. with a book open. CMD:MEM prints the heap now; CMD:ESPNOW_ON / CMD:ESPNOW_OFF start and
+      // stop Wi-Fi STA + ESP-NOW on channel 1 (no peer, nothing sent) and print the heap before and after.
+      const auto printHeap = [](const char* when) {
+        const auto heap = HalMemory::getInternalHeap();
+        LOG_INF("DIAG", "%s: free=%zu min_free=%zu max_block=%zu wifi_mode=%d", when, heap.freeBytes, heap.minFreeBytes,
+                heap.largestBlockBytes, static_cast<int>(WiFi.getMode()));
+      };
+      if (cmd == "MEM") {
+        printHeap("mem");
+      } else if (cmd == "ESPNOW_ON") {
+        printHeap("espnow_on before");
+        const bool modeOk = WiFi.mode(WIFI_STA);
+        const esp_err_t chanErr = esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+        const esp_err_t initErr = esp_now_init();
+        LOG_INF("DIAG", "espnow_on: wifi_sta=%d set_channel=%d esp_now_init=%d", modeOk ? 1 : 0,
+                static_cast<int>(chanErr), static_cast<int>(initErr));
+        printHeap("espnow_on after");
+      } else if (cmd == "ESPNOW_OFF") {
+        printHeap("espnow_off before");
+        const esp_err_t deinitErr = esp_now_deinit();
+        WiFi.mode(WIFI_OFF);
+        LOG_INF("DIAG", "espnow_off: esp_now_deinit=%d", static_cast<int>(deinitErr));
+        printHeap("espnow_off after");
+      }
+#endif
     }
   }
 
