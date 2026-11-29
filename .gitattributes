@@ -1,0 +1,11 @@
+# Keep LF line endings in the working tree on every OS.
+# Upstream files are LF; Windows core.autocrlf=true turned them into CRLF, which
+# broke the SdFat patch step (git apply) and the bash scripts/hooks.
+* text=auto eol=lf
+
+# Upstream stores these with CRLF; leave them exactly as committed.
+lib/EpdFont/builtinFonts/source/NotoSans/OFL.txt -text
+lib/EpdFont/builtinFonts/source/NotoSansHebrew/OFL.txt -text
+lib/EpdFont/builtinFonts/source/NotoSerif/OFL.txt -text
+lib/EpdFont/builtinFonts/source/Ubuntu/UFL.txt -text
+test/hyphenation_eval/resources/swedish_hyphenation_tests.txt -text
