@@ -24,6 +24,10 @@
 #include <builtinFonts/all.h>
 #include <esp_heap_caps.h>
 #include <esp_wifi.h>
+#ifdef UNITLINK_ESPNOW
+#include <HalEspNowLink.h>
+#include <UnitLinkSession.h>
+#endif
 #ifdef CROSSPOINT_DIAG_ESPNOW
 #include <esp_event.h>
 #include <esp_netif.h>
@@ -1038,6 +1042,38 @@ void loop() {
     lastMemPrint = millis();
   }
 
+#ifdef UNITLINK_ESPNOW
+  // CrossPoint KO Dual link test (env:x4-link / env:x4pro-link): a UnitLink session over ESP-NOW, started and
+  // stopped by CMD:LINK_LEFT / CMD:LINK_RIGHT / CMD:LINK_STOP below. Once linked, the sender is locked as the peer.
+  static HalEspNowLink linkPort;
+  static unitlink::Session linkSession(linkPort);
+  static unitlink::Status linkLastStatus = unitlink::Status::Idle;
+  const auto linkLog = [](const char* when) {
+    const auto heap = HalMemory::getInternalHeap();
+    uint8_t mac[6] = {};
+    linkPort.lastSender(mac);
+    LOG_INF("LINK",
+            "%s: status=%d sent=%u recv=%u dropped=%u send_fail=%u rssi=%d last_sender=%02X:%02X:%02X:%02X:%02X:%02X"
+            " locked=%d free=%zu min_free=%zu max_block=%zu",
+            when, static_cast<int>(linkSession.status()), static_cast<unsigned>(linkPort.bytesSent()),
+            static_cast<unsigned>(linkPort.bytesReceived()), static_cast<unsigned>(linkPort.packetsDropped()),
+            static_cast<unsigned>(linkPort.sendFailures()), linkPort.lastRssi(), mac[0], mac[1], mac[2], mac[3], mac[4],
+            mac[5], linkPort.peerLocked() ? 1 : 0, heap.freeBytes, heap.minFreeBytes, heap.largestBlockBytes);
+  };
+  if (linkPort.active()) {
+    linkSession.update(millis());
+    const unitlink::Status now = linkSession.status();
+    if (now != linkLastStatus) {
+      if (now == unitlink::Status::Linked && !linkPort.peerLocked()) {
+        uint8_t peer[6];
+        if (linkPort.lastSender(peer)) linkPort.lockPeer(peer);
+      }
+      linkLastStatus = now;
+      linkLog("status changed");
+    }
+  }
+#endif
+
   // Handle incoming serial commands,
   // nb: we use logSerial from logging to avoid deprecation warnings
   if (logSerial.available() > 0) {
@@ -1138,6 +1174,37 @@ void loop() {
         printHeap("steps_off after esp_wifi_stop");
         LOG_INF("DIAG", "steps_off esp_wifi_deinit=%d", static_cast<int>(esp_wifi_deinit()));
         printHeap("steps_off after esp_wifi_deinit");
+      }
+#endif
+#ifdef UNITLINK_ESPNOW
+      if (cmd == "LINK_LEFT" || cmd == "LINK_RIGHT") {
+        if (linkPort.active()) {
+          linkLog("already running");
+        } else {
+          linkLog("link start before");
+          if (linkPort.begin()) {
+            unitlink::Config config;
+            config.role = cmd == "LINK_LEFT" ? unitlink::Role::Left : unitlink::Role::Right;
+            linkSession.start(config, millis());
+            uint8_t mac[6] = {};
+            linkPort.localMac(mac);
+            LOG_INF("LINK", "started as %s, this unit %02X:%02X:%02X:%02X:%02X:%02X",
+                    config.role == unitlink::Role::Left ? "left" : "right", mac[0], mac[1], mac[2], mac[3], mac[4],
+                    mac[5]);
+          } else {
+            LOG_ERR("LINK", "transport did not start: %s", linkPort.lastError());
+          }
+          linkLog("link start after");
+        }
+      } else if (cmd == "LINK_STATUS") {
+        linkLog("status");
+      } else if (cmd == "LINK_STOP") {
+        linkLog("link stop before");
+        linkSession.stop();
+        linkPort.end();
+        linkPort.unlockPeer();
+        linkLastStatus = unitlink::Status::Idle;
+        linkLog("link stop after");
       }
 #endif
     }
