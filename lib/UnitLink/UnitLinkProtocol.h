@@ -12,7 +12,7 @@ namespace unitlink {
 constexpr uint8_t SOF = 0xA5;
 constexpr size_t MAX_PAYLOAD = 200;  // room for a book path
 constexpr size_t FRAME_OVERHEAD = 5;
-constexpr uint8_t PROTOCOL_VERSION = 6;
+constexpr uint8_t PROTOCOL_VERSION = 7;  // 7: CrossPoint KO Dual Anki messages (18..23)
 
 enum class Type : uint8_t {
   Hello = 1,  // pairing and heartbeat: role, version, book id, layout hash, whether the sender considers itself linked
@@ -32,6 +32,14 @@ enum class Type : uint8_t {
   Close = 14,      // either way: the sender left this book (its id); a peer reading it leaves too
   FileReq = 16,    // receiver -> sender: send the open book from this offset, so many chunks (see FileRequest)
   FileData = 17,   // sender -> receiver: one chunk of the open book (see FILE_HEADER_LEN)
+  // CrossPoint KO Dual: dual-screen Anki study (left asks, right shows the answer). See
+  // docs/ko-dual/anki-dual-design.md.
+  AnkiCard = 18,       // left -> right: the card both units show, and which face (see AnkiCard)
+  AnkiCardAck = 19,    // echoes the seq of an AnkiCard
+  AnkiKey = 20,        // right -> left: a study press the left unit carries out (see AnkiAction)
+  AnkiKeyAck = 21,     // echoes the seq of an AnkiKey
+  AnkiCommit = 22,     // left -> right: a saved evaluation and the card's new 64-byte progress state
+  AnkiCommitAck = 23,  // echoes the seq of an AnkiCommit
 };
 
 constexpr size_t HELLO_LEN = 16;
@@ -47,7 +55,11 @@ constexpr size_t MARKS_MAX_TOTAL = 16384;
 constexpr size_t FILE_REQ_LEN = 9;     // book id, offset, chunk count
 constexpr size_t FILE_HEADER_LEN = 8;  // total size of the file, offset of this chunk
 constexpr size_t FILE_CHUNK_DATA = MAX_PAYLOAD - FILE_HEADER_LEN;
-constexpr uint8_t FILE_WINDOW = 24;  // chunks asked for at once; the receive side holds this many
+constexpr uint8_t FILE_WINDOW = 24;                     // chunks asked for at once; the receive side holds this many
+constexpr size_t ANKI_CARD_LEN = 20;                    // seq, deck hash, card id, day, face, flags
+constexpr size_t ANKI_KEY_LEN = 3;                      // seq, action
+constexpr size_t ANKI_STATE_LEN = 64;                   // one anki progress slot (X4PRG2), carried opaque
+constexpr size_t ANKI_COMMIT_LEN = 7 + ANKI_STATE_LEN;  // seq, deck hash, flags, state
 
 // Every message has a fixed payload size except Book (a path). Checking the size as soon as it arrives lets the parser
 // drop a stray SOF from line noise at once instead of waiting for a long payload that will never come.
@@ -86,6 +98,16 @@ inline bool lengthAllowed(Type type, size_t len) {
       return len == FILE_REQ_LEN;
     case Type::FileData:
       return len > FILE_HEADER_LEN && len <= MAX_PAYLOAD;
+    case Type::AnkiCard:
+      return len == ANKI_CARD_LEN;
+    case Type::AnkiKey:
+      return len == ANKI_KEY_LEN;
+    case Type::AnkiCommit:
+      return len == ANKI_COMMIT_LEN;
+    case Type::AnkiCardAck:
+    case Type::AnkiKeyAck:
+    case Type::AnkiCommitAck:
+      return len == 2;
   }
   return false;
 }
@@ -490,6 +512,98 @@ inline uint8_t incompatibleReasons(const Hello& a, const Hello& b) {
   if (a.layoutHash != b.layoutHash) r |= INCOMPATIBLE_LAYOUT;
   if (a.role == b.role) r |= INCOMPATIBLE_ROLE;
   return r;
+}
+
+// --- CrossPoint KO Dual: dual-screen Anki ---------------------------------------------------------------------
+// The left unit runs the study session and owns the decision; the right unit shows the answer face of the same
+// card from its own copy of the deck (only ids cross the link) and forwards presses. Both units must have the same
+// deck: Hello's bookId carries the deck hash while studying, so a different deck shows as INCOMPATIBLE_BOOK.
+
+enum class AnkiFace : uint8_t { Question = 0, Answer = 1 };
+enum AnkiCardFlags : uint8_t { ANKI_COMBINED = 1 };  // the Combined-study profile rather than a single deck
+
+struct AnkiCard {
+  uint32_t deckHash = 0;  // of the deck id
+  uint64_t cardId = 0;
+  int32_t day = 0;  // the study date (days), so both units schedule against the same day
+  AnkiFace face = AnkiFace::Question;
+  uint8_t flags = 0;
+  bool operator==(const AnkiCard& o) const {
+    return deckHash == o.deckHash && cardId == o.cardId && day == o.day && face == o.face && flags == o.flags;
+  }
+};
+
+inline void put64(uint8_t* p, uint64_t v) {
+  put32(p, static_cast<uint32_t>(v));
+  put32(p + 4, static_cast<uint32_t>(v >> 32));
+}
+inline uint64_t get64(const uint8_t* p) {
+  return static_cast<uint64_t>(get32(p)) | static_cast<uint64_t>(get32(p + 4)) << 32;
+}
+
+inline size_t encodeAnkiCard(uint16_t seq, const AnkiCard& c, uint8_t* out) {
+  uint8_t p[ANKI_CARD_LEN];
+  put16(p, seq);
+  put32(p + 2, c.deckHash);
+  put64(p + 6, c.cardId);
+  put32(p + 14, static_cast<uint32_t>(c.day));
+  p[18] = static_cast<uint8_t>(c.face);
+  p[19] = c.flags;
+  return encode(Type::AnkiCard, p, sizeof(p), out);
+}
+
+inline bool decodeAnkiCard(const Frame& f, uint16_t& seq, AnkiCard& c) {
+  if (f.type != Type::AnkiCard || f.len != ANKI_CARD_LEN || f.payload[18] > 1 || (f.payload[19] & ~ANKI_COMBINED))
+    return false;
+  seq = get16(f.payload);
+  c.deckHash = get32(f.payload + 2);
+  c.cardId = get64(f.payload + 6);
+  c.day = static_cast<int32_t>(get32(f.payload + 14));
+  c.face = static_cast<AnkiFace>(f.payload[18]);
+  c.flags = f.payload[19];
+  return true;
+}
+
+// Presses on the right unit. Again/Good follow the left unit's select-then-confirm rule, so a right press is the
+// same as the left one.
+enum class AnkiAction : uint8_t { Reveal = 1, Again = 2, Good = 3, NextPage = 4, Back = 5 };
+
+inline size_t encodeAnkiKey(uint16_t seq, AnkiAction action, uint8_t* out) {
+  uint8_t p[ANKI_KEY_LEN];
+  put16(p, seq);
+  p[2] = static_cast<uint8_t>(action);
+  return encode(Type::AnkiKey, p, sizeof(p), out);
+}
+
+inline bool decodeAnkiKey(const Frame& f, uint16_t& seq, AnkiAction& action) {
+  if (f.type != Type::AnkiKey || f.len != ANKI_KEY_LEN || f.payload[2] < 1 || f.payload[2] > 5) return false;
+  seq = get16(f.payload);
+  action = static_cast<AnkiAction>(f.payload[2]);
+  return true;
+}
+
+struct AnkiCommit {
+  uint32_t deckHash = 0;
+  uint8_t flags = 0;                   // AnkiCardFlags
+  uint8_t state[ANKI_STATE_LEN] = {};  // the card's new progress slot, exactly as the left unit wrote it
+};
+
+inline size_t encodeAnkiCommit(uint16_t seq, const AnkiCommit& c, uint8_t* out) {
+  uint8_t p[ANKI_COMMIT_LEN];
+  put16(p, seq);
+  put32(p + 2, c.deckHash);
+  p[6] = c.flags;
+  memcpy(p + 7, c.state, ANKI_STATE_LEN);
+  return encode(Type::AnkiCommit, p, sizeof(p), out);
+}
+
+inline bool decodeAnkiCommit(const Frame& f, uint16_t& seq, AnkiCommit& c) {
+  if (f.type != Type::AnkiCommit || f.len != ANKI_COMMIT_LEN || (f.payload[6] & ~ANKI_COMBINED)) return false;
+  seq = get16(f.payload);
+  c.deckHash = get32(f.payload + 2);
+  c.flags = f.payload[6];
+  memcpy(c.state, f.payload + 7, ANKI_STATE_LEN);
+  return true;
 }
 
 }  // namespace unitlink

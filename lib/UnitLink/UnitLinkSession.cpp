@@ -40,7 +40,22 @@ void Session::start(const Config& config, uint32_t nowMs) {
   layoutUnacked = false;
   layoutReady = false;
   haveAppliedLayout = false;
+  resetAnki();
+  ankiCommitOutCount = 0;
+  ankiCommitInCount = 0;
+  haveAnkiCommitSeq = false;
   sendHello(nowMs);
+}
+
+// Card and presses belong to the deck being studied; commits are kept (each names its own deck).
+void Session::resetAnki() {
+  ankiCardSent = false;
+  ankiCardAcked_ = false;
+  ankiCardReady = false;
+  haveAnkiCardSeq = false;
+  ankiKeyOutCount = 0;
+  ankiKeyInCount = 0;
+  haveAnkiKeySeq = false;
 }
 
 void Session::setIdentity(uint32_t bookId, uint32_t layoutHash, uint32_t nowMs) {
@@ -61,6 +76,7 @@ void Session::setIdentity(uint32_t bookId, uint32_t layoutHash, uint32_t nowMs) 
   peerDisplayKnown = false;
   displayPending = false;
   displayPendingParts = 0;
+  resetAnki();
   sendHello(nowMs);
 }
 
@@ -128,6 +144,11 @@ void Session::update(uint32_t nowMs) {
   }
   if (currentStatus != Status::Linked) gotoOutPending = false;
   if (gotoOutPending && nowMs - lastGotoTx >= RESEND_MS) sendGotoFrame(nowMs);
+  if (ankiCardSent && !ankiCardAcked_ && canSendState() && nowMs - lastAnkiCardTx >= RESEND_MS)
+    sendAnkiCardFrame(nowMs);
+  if (currentStatus != Status::Linked) ankiKeyOutCount = 0;  // as for Key: no press acts long after it was made
+  if (ankiKeyOutCount && nowMs - lastAnkiKeyTx >= RESEND_MS) sendAnkiKeyFrame(nowMs);
+  if (ankiCommitOutCount && canSendState() && nowMs - lastAnkiCommitTx >= RESEND_MS) sendAnkiCommitFrame(nowMs);
   if (layoutUnacked) {
     if (nowMs - layoutSince >= LAYOUT_GIVE_UP_MS) {
       layoutUnacked = false;
@@ -330,7 +351,10 @@ void Session::handleFrame(const Frame& f, uint32_t nowMs) {
         peerFresh++;
         haveKeySeq = false;  // a restarted right unit counts its presses from the start again
         haveGotoSeq = false;
-        haveRemote = false;  // a restarted left unit counts its positions from the start again
+        haveAnkiKeySeq = false;
+        haveAnkiCardSeq = false;    // a restarted left unit counts its cards and commits from the start again
+        haveAnkiCommitSeq = false;  // a repeated commit is harmless: storing the same state twice changes nothing
+        haveRemote = false;         // a restarted left unit counts its positions from the start again
       }
       const bool wasLinked = currentStatus == Status::Linked;
       currentStatus = Status::Linked;
@@ -340,6 +364,10 @@ void Session::handleFrame(const Frame& f, uint32_t nowMs) {
       if (!peer.linked && haveSent) {
         acked = false;
         sendPageState(nowMs);
+      }
+      if (!peer.linked && ankiCardSent) {
+        ankiCardAcked_ = false;
+        sendAnkiCardFrame(nowMs);
       }
       return;
     }
@@ -474,6 +502,87 @@ void Session::handleFrame(const Frame& f, uint32_t nowMs) {
       if (gotoOutPending && seq == gotoSeq) gotoOutPending = false;
       return;
     }
+    case Type::AnkiCard: {
+      uint16_t seq;
+      AnkiCard card;
+      if (cfg.role != Role::Right || !decodeAnkiCard(f, seq, card)) return;
+      lastRx = nowMs;
+      if (!haveAnkiCardSeq || seqNewer(seq, lastAnkiCardSeq)) {  // the newest card wins; a stale copy is ignored
+        haveAnkiCardSeq = true;
+        lastAnkiCardSeq = seq;
+        ankiCardIn = card;
+        ankiCardReady = true;
+      }
+      uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+      sendBytes(buf, encodeAck(seq, buf, Type::AnkiCardAck));
+      return;
+    }
+    case Type::AnkiCardAck: {
+      uint16_t seq;
+      if (cfg.role != Role::Left || !decodeAck(f, seq, Type::AnkiCardAck)) return;
+      lastRx = nowMs;
+      if (ankiCardSent && seq == ankiCardSeq) ankiCardAcked_ = true;
+      return;
+    }
+    case Type::AnkiKey: {
+      uint16_t seq;
+      AnkiAction action;
+      if (cfg.role != Role::Left || !decodeAnkiKey(f, seq, action)) return;
+      lastRx = nowMs;
+      if (!haveAnkiKeySeq || seq != lastAnkiKeySeq) {
+        haveAnkiKeySeq = true;
+        lastAnkiKeySeq = seq;
+        if (ankiKeyInCount < ANKI_KEY_QUEUE) ankiKeyIn[ankiKeyInCount++] = action;
+      }
+      uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+      sendBytes(buf, encodeAck(seq, buf, Type::AnkiKeyAck));
+      return;
+    }
+    case Type::AnkiKeyAck: {
+      uint16_t seq;
+      if (cfg.role != Role::Right || !decodeAck(f, seq, Type::AnkiKeyAck)) return;
+      lastRx = nowMs;
+      if (ankiKeyOutCount && seq == ankiKeySeq) {
+        for (size_t i = 1; i < ankiKeyOutCount; i++) ankiKeyOut[i - 1] = ankiKeyOut[i];
+        ankiKeyOutCount--;
+        if (ankiKeyOutCount) {
+          ankiKeySeq++;
+          sendAnkiKeyFrame(nowMs);
+        }
+      }
+      return;
+    }
+    case Type::AnkiCommit: {
+      uint16_t seq;
+      AnkiCommit commit;
+      if (cfg.role != Role::Right || !decodeAnkiCommit(f, seq, commit)) return;
+      lastRx = nowMs;
+      const bool repeat = haveAnkiCommitSeq && seq == lastAnkiCommitSeq;
+      if (!repeat) {
+        // Not confirmed while there is no room, so the left unit keeps resending it: none is ever lost.
+        if (ankiCommitInCount >= ANKI_COMMIT_QUEUE) return;
+        haveAnkiCommitSeq = true;
+        lastAnkiCommitSeq = seq;
+        ankiCommitIn[ankiCommitInCount++] = commit;
+      }
+      uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+      sendBytes(buf, encodeAck(seq, buf, Type::AnkiCommitAck));
+      return;
+    }
+    case Type::AnkiCommitAck: {
+      uint16_t seq;
+      if (cfg.role != Role::Left || !decodeAck(f, seq, Type::AnkiCommitAck)) return;
+      lastRx = nowMs;
+      if (ankiCommitOutCount && seq == ankiCommitSeq) {
+        for (size_t i = 1; i < ankiCommitOutCount; i++) ankiCommitOut[i - 1] = ankiCommitOut[i];
+        ankiCommitOutCount--;
+        if (ankiCommitOutCount) {
+          ankiCommitSeq++;
+          sendAnkiCommitFrame(nowMs);
+        }
+      }
+      return;
+    }
     case Type::KeyAck: {
       uint16_t seq;
       if (!decodeAck(f, seq, Type::KeyAck)) return;
@@ -585,6 +694,79 @@ bool Session::takeSleepRequest() {
   const bool r = sleepRequested;
   sleepRequested = false;
   return r;
+}
+
+// --- CrossPoint KO Dual: dual-screen Anki ---
+
+void Session::sendAnkiCardFrame(uint32_t nowMs) {
+  uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+  sendBytes(buf, encodeAnkiCard(ankiCardSeq, ankiCardOut, buf));
+  lastAnkiCardTx = nowMs;
+}
+
+bool Session::publishAnkiCard(const AnkiCard& card, uint32_t nowMs) {
+  if (currentStatus == Status::Idle || cfg.role != Role::Left) return false;
+  ankiCardSeq++;
+  ankiCardOut = card;
+  ankiCardSent = true;
+  ankiCardAcked_ = false;
+  if (canSendState()) sendAnkiCardFrame(nowMs);
+  return true;
+}
+
+bool Session::takeAnkiCard(AnkiCard& card) {
+  if (!ankiCardReady) return false;
+  card = ankiCardIn;
+  ankiCardReady = false;
+  return true;
+}
+
+void Session::sendAnkiKeyFrame(uint32_t nowMs) {
+  uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+  sendBytes(buf, encodeAnkiKey(ankiKeySeq, ankiKeyOut[0], buf));
+  lastAnkiKeyTx = nowMs;
+}
+
+bool Session::sendAnkiKey(AnkiAction action, uint32_t nowMs) {
+  if (currentStatus != Status::Linked || cfg.role != Role::Right || ankiKeyOutCount >= ANKI_KEY_QUEUE) return false;
+  ankiKeyOut[ankiKeyOutCount++] = action;
+  if (ankiKeyOutCount == 1) {
+    ankiKeySeq++;
+    sendAnkiKeyFrame(nowMs);
+  }
+  return true;
+}
+
+bool Session::takeAnkiKey(AnkiAction& action) {
+  if (!ankiKeyInCount) return false;
+  action = ankiKeyIn[0];
+  for (size_t i = 1; i < ankiKeyInCount; i++) ankiKeyIn[i - 1] = ankiKeyIn[i];
+  ankiKeyInCount--;
+  return true;
+}
+
+void Session::sendAnkiCommitFrame(uint32_t nowMs) {
+  uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+  sendBytes(buf, encodeAnkiCommit(ankiCommitSeq, ankiCommitOut[0], buf));
+  lastAnkiCommitTx = nowMs;
+}
+
+bool Session::sendAnkiCommit(const AnkiCommit& commit, uint32_t nowMs) {
+  if (currentStatus == Status::Idle || cfg.role != Role::Left || ankiCommitOutCount >= ANKI_COMMIT_QUEUE) return false;
+  ankiCommitOut[ankiCommitOutCount++] = commit;
+  if (ankiCommitOutCount == 1) {
+    ankiCommitSeq++;
+    if (canSendState()) sendAnkiCommitFrame(nowMs);
+  }
+  return true;
+}
+
+bool Session::takeAnkiCommit(AnkiCommit& commit) {
+  if (!ankiCommitInCount) return false;
+  commit = ankiCommitIn[0];
+  for (size_t i = 1; i < ankiCommitInCount; i++) ankiCommitIn[i - 1] = ankiCommitIn[i];
+  ankiCommitInCount--;
+  return true;
 }
 
 }  // namespace unitlink

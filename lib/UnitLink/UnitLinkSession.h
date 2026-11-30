@@ -150,6 +150,27 @@ class Session {
   void sendSleep();
   bool takeSleepRequest();
 
+  // --- CrossPoint KO Dual: dual-screen Anki (see AnkiCard in UnitLinkProtocol.h) ---
+  static constexpr size_t ANKI_KEY_QUEUE = 4;
+  static constexpr size_t ANKI_COMMIT_QUEUE = 8;
+  // Left unit: the card and face both units show. Only the newest matters: it replaces one not yet confirmed and is
+  // resent until the right unit confirms it (also after the link comes back).
+  bool publishAnkiCard(const AnkiCard& card, uint32_t nowMs);
+  bool ankiCardAcked() const { return !ankiCardSent || ankiCardAcked_; }
+  // Right unit: true once for each new card or face from the left unit.
+  bool takeAnkiCard(AnkiCard& card);
+  // Right unit: a study press for the left unit to carry out. Queued like sendKey(); dropped if the link goes down,
+  // so a press never acts long after it was made.
+  bool sendAnkiKey(AnkiAction action, uint32_t nowMs);
+  // Left unit: the next press from the right unit, oldest first.
+  bool takeAnkiKey(AnkiAction& action);
+  // Left unit: a saved evaluation for the right unit to store. Every one must arrive, in order: up to
+  // ANKI_COMMIT_QUEUE wait, each resent until confirmed, and they are kept across a lost link. False when full.
+  bool sendAnkiCommit(const AnkiCommit& commit, uint32_t nowMs);
+  size_t ankiCommitsPending() const { return ankiCommitOutCount; }
+  // Right unit: the next evaluation to store, oldest first; each arrives exactly once.
+  bool takeAnkiCommit(AnkiCommit& commit);
+
  private:
   void handleFrame(const Frame& f, uint32_t nowMs);
   void sendHello(uint32_t nowMs);
@@ -161,6 +182,10 @@ class Session {
   void sendKeyFrame(uint32_t nowMs);
   void sendGotoFrame(uint32_t nowMs);
   void sendLayoutFrame(uint32_t nowMs);
+  void sendAnkiCardFrame(uint32_t nowMs);
+  void sendAnkiKeyFrame(uint32_t nowMs);
+  void sendAnkiCommitFrame(uint32_t nowMs);
+  void resetAnki();
 
   Port& port;
   Parser parser;
@@ -257,6 +282,35 @@ class Session {
   bool marksReady = false;
   bool haveApplied = false;
   uint16_t appliedCrc = 0;
+
+  // Anki card: left side the newest one and whether it is confirmed; right side the newest one not yet taken.
+  AnkiCard ankiCardOut;
+  uint16_t ankiCardSeq = 0;
+  bool ankiCardSent = false;
+  bool ankiCardAcked_ = false;
+  uint32_t lastAnkiCardTx = 0;
+  AnkiCard ankiCardIn;
+  bool ankiCardReady = false;
+  uint16_t lastAnkiCardSeq = 0;
+  bool haveAnkiCardSeq = false;
+  // Anki presses (right -> left), like Key.
+  AnkiAction ankiKeyOut[ANKI_KEY_QUEUE] = {};
+  size_t ankiKeyOutCount = 0;
+  uint16_t ankiKeySeq = 0;
+  uint32_t lastAnkiKeyTx = 0;
+  AnkiAction ankiKeyIn[ANKI_KEY_QUEUE] = {};
+  size_t ankiKeyInCount = 0;
+  uint16_t lastAnkiKeySeq = 0;
+  bool haveAnkiKeySeq = false;
+  // Anki commits (left -> right): every one delivered once, in order.
+  AnkiCommit ankiCommitOut[ANKI_COMMIT_QUEUE];
+  size_t ankiCommitOutCount = 0;
+  uint16_t ankiCommitSeq = 0;
+  uint32_t lastAnkiCommitTx = 0;
+  AnkiCommit ankiCommitIn[ANKI_COMMIT_QUEUE];
+  size_t ankiCommitInCount = 0;
+  uint16_t lastAnkiCommitSeq = 0;
+  bool haveAnkiCommitSeq = false;
 };
 
 }  // namespace unitlink
