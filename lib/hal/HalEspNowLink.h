@@ -27,10 +27,13 @@ class HalEspNowLink : public unitlink::Port {
   // Received bytes wait here until Session::update() reads them. Allocated by begin(), freed by end(). A window of
   // book-file chunks (FILE_WINDOW = 24 frames of up to 205 bytes) must fit while the reader is busy.
   static constexpr size_t RX_RING_BYTES = 6144;
+  // Enough for a link that never carries a book (dual Anki: frames of at most 76 bytes, one in flight per kind).
+  static constexpr size_t SMALL_RX_RING_BYTES = 2048;
 
-  // Starts the radio on the given channel. False if Arduino Wi-Fi is on, the ring cannot be allocated, or any
-  // ESP-IDF step fails (everything started so far is torn down again). lastError() names the failed step.
-  bool begin(uint8_t channel = DEFAULT_CHANNEL);
+  // Starts the radio on the given channel with a receive ring of `ringBytes`. False if Arduino Wi-Fi is on, the ring
+  // cannot be allocated, or any ESP-IDF step fails (everything started so far is torn down again). lastError() names
+  // the failed step.
+  bool begin(uint8_t channel = DEFAULT_CHANNEL, size_t ringBytes = RX_RING_BYTES);
   void end();
   bool active() const;
 

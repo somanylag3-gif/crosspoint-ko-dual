@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 
 namespace unitlink {
 
@@ -473,7 +474,9 @@ void Session::handleFrame(const Frame& f, uint32_t nowMs) {
       FileChunk chunk;
       if (!decodeFileChunk(f, chunk)) return;
       lastRx = nowMs;
-      if (fileInCount < FILE_WINDOW) fileIn[(fileInHead + fileInCount++) % FILE_WINDOW] = chunk;
+      // Out of memory drops the chunk; the receiver asks for it again, as for one lost on the wire.
+      if (!fileIn) fileIn.reset(new (std::nothrow) FileChunk[FILE_WINDOW]);
+      if (fileIn && fileInCount < FILE_WINDOW) fileIn[(fileInHead + fileInCount++) % FILE_WINDOW] = chunk;
       return;
     }
     case Type::Close: {

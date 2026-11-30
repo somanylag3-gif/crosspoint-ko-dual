@@ -309,7 +309,8 @@ bool AnkiStudyActivity::startLink() {
     LOG_ERR("ANKI", "OOM: link session (%u bytes)", unsigned(sizeof(Link)));
     return false;
   }
-  if (link->port.active() || !link->port.begin()) {
+  // Anki never transfers a book over the link: the small ring is enough and leaves the X4 about 4 KB more heap.
+  if (link->port.active() || !link->port.begin(HalEspNowLink::DEFAULT_CHANNEL, HalEspNowLink::SMALL_RX_RING_BYTES)) {
     LOG_ERR("ANKI", "Radio unavailable: %s", link->port.lastError());
     link.reset();
     return false;

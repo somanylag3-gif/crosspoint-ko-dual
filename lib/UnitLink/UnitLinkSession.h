@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "UnitLinkProtocol.h"
@@ -272,7 +273,9 @@ class Session {
   // Book transfer: the request waiting to be served, and the chunks waiting to be written.
   FileRequest fileReq;
   bool fileReqReady = false;
-  FileChunk fileIn[FILE_WINDOW];
+  // CrossPoint KO Dual: allocated when the first chunk arrives (about 4.9 KB), so a session that never receives a book
+  // (dual Anki on the X4) does not carry it.
+  std::unique_ptr<FileChunk[]> fileIn;
   size_t fileInHead = 0;
   size_t fileInCount = 0;
 

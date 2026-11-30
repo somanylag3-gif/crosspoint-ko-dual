@@ -19,6 +19,7 @@ const uint8_t BROADCAST[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
 // Shared with the Wi-Fi task (receive/send callbacks); guarded by rxLock.
 portMUX_TYPE rxLock = portMUX_INITIALIZER_UNLOCKED;
 uint8_t* rxRing = nullptr;
+size_t rxSize = HalEspNowLink::RX_RING_BYTES;  // of the current ring
 size_t rxHead = 0;
 size_t rxTail = 0;
 uint8_t peerMac[ESP_NOW_ETH_ALEN] = {};
@@ -40,11 +41,11 @@ void onReceive(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
   bool accepted = false;
   portENTER_CRITICAL(&rxLock);
   if (rxRing != nullptr && (!peerIsLocked || memcmp(info->src_addr, peerMac, ESP_NOW_ETH_ALEN) == 0)) {
-    const size_t used = (rxHead + HalEspNowLink::RX_RING_BYTES - rxTail) % HalEspNowLink::RX_RING_BYTES;
-    if (static_cast<size_t>(len) < HalEspNowLink::RX_RING_BYTES - used) {
+    const size_t used = (rxHead + rxSize - rxTail) % rxSize;
+    if (static_cast<size_t>(len) < rxSize - used) {
       for (int i = 0; i < len; i++) {
         rxRing[rxHead] = data[i];
-        rxHead = (rxHead + 1) % HalEspNowLink::RX_RING_BYTES;
+        rxHead = (rxHead + 1) % rxSize;
       }
       if (!peerIsLocked) {
         memcpy(senderMac, info->src_addr, ESP_NOW_ETH_ALEN);
@@ -95,7 +96,7 @@ void teardown(bool nowUp, bool wifiStarted, bool wifiInited) {
 }
 }  // namespace
 
-bool HalEspNowLink::begin(uint8_t channel) {
+bool HalEspNowLink::begin(uint8_t channel, size_t ringBytes) {
   if (running) return true;
   errorStep = "";
   if (WiFi.getMode() != WIFI_MODE_NULL) {
@@ -103,14 +104,16 @@ bool HalEspNowLink::begin(uint8_t channel) {
     LOG_ERR(TAG, "Not started: %s", errorStep);
     return false;
   }
-  uint8_t* ring = static_cast<uint8_t*>(malloc(RX_RING_BYTES));
+  if (ringBytes < 256) ringBytes = 256;  // a frame of the largest kind must always fit
+  uint8_t* ring = static_cast<uint8_t*>(malloc(ringBytes));
   if (ring == nullptr) {
     errorStep = "rx ring alloc";
-    LOG_ERR(TAG, "Not started: %s (%u bytes)", errorStep, static_cast<unsigned>(RX_RING_BYTES));
+    LOG_ERR(TAG, "Not started: %s (%u bytes)", errorStep, static_cast<unsigned>(ringBytes));
     return false;
   }
   portENTER_CRITICAL(&rxLock);
   rxRing = ring;
+  rxSize = ringBytes;
   rxHead = rxTail = 0;
   haveSender = false;
   rssiNow = 0;
@@ -230,7 +233,7 @@ int HalEspNowLink::read() {
   portENTER_CRITICAL(&rxLock);
   if (rxRing != nullptr && rxTail != rxHead) {
     c = rxRing[rxTail];
-    rxTail = (rxTail + 1) % RX_RING_BYTES;
+    rxTail = (rxTail + 1) % rxSize;
   }
   portEXIT_CRITICAL(&rxLock);
   return c;
