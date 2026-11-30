@@ -24,6 +24,7 @@
 #include "KOReaderSettingsActivity.h"
 #include "KeyboardLayoutsActivity.h"
 #include "LanguageSelectActivity.h"
+#include "LinkActivity.h"
 #include "MappedInputManager.h"
 #include "OpdsServerListActivity.h"
 #include "OtaUpdateActivity.h"
@@ -39,6 +40,7 @@
 #include "components/UiAppHelpers.h"
 #include "fontIds.h"
 #include "util/PluginEvents.h"
+#include "util/UnitLinkService.h"
 
 namespace fui = freeink::ui;
 
@@ -139,6 +141,12 @@ void SettingsActivity::rebuildSettings() {
   addAction(SettingsSection::Network, StrId::STR_KOREADER_SYNC, SettingAction::KOReaderSync);
   addAction(SettingsSection::Network, StrId::STR_OPDS_SERVERS, SettingAction::OPDSBrowser);
   addAction(SettingsSection::Network, StrId::STR_PLUGINS, SettingAction::Plugins);
+#if defined(UNITLINK_ESPNOW)
+  // CrossPoint KO Dual: two units over ESP-NOW. While the link runs, ending it takes one press.
+  addAction(SettingsSection::Network, StrId::STR_LINK_UNIT, SettingAction::LinkUnit);
+  if (UnitLinkService::get().running())
+    addAction(SettingsSection::Network, StrId::STR_LINK_CANCEL, SettingAction::EndLink);
+#endif
 
   // OTA fetches this board's own release asset (see OtaUpdater); boards whose
   // asset isn't published yet just report no update available. The Picco's
@@ -350,6 +358,12 @@ void SettingsActivity::toggleSelectedSetting() {
       }
       case SettingAction::ClearCache:
         startActivityForResult(std::make_unique<ClearCacheActivity>(renderer, mappedInput), resultHandler);
+        break;
+      case SettingAction::LinkUnit:
+        startActivityForResult(std::make_unique<LinkActivity>(renderer, mappedInput), resultHandler);
+        break;
+      case SettingAction::EndLink:
+        UnitLinkService::get().endAndRestart();
         break;
       case SettingAction::CheckForUpdates:
         startActivityForResult(std::make_unique<OtaUpdateActivity>(renderer, mappedInput), resultHandler);

@@ -61,6 +61,8 @@
 #include "util/ScreenshotUtil.h"
 #include "util/SlideSwitch.h"
 #include "util/Timezones.h"
+#include "util/TouchLock.h"
+#include "util/UnitLinkService.h"
 
 GfxRenderer renderer(display);
 MappedInputManager mappedInputManager(gpio, renderer);
@@ -583,7 +585,8 @@ static bool holdSleepWhileUsbPowered() {
 
 // Enter deep sleep mode
 void enterDeepSleep(bool fromTimeout = false) {
-  HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
+  HalPowerManager::Lock powerLock;         // Ensure we are at normal CPU frequency for sleep preparation
+  UnitLinkService::get().announceSleep();  // the other unit of a linked pair sleeps too
   APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
 
   // Sleep may end in a power-off (battery death, latch); persist the clock
@@ -777,6 +780,7 @@ void setup() {
   HalSystem::checkPanic();
 
   APP_STATE.loadFromFile();
+  touchlock::restore();
   const bool isSleepWake = wakeupReason == HalGPIO::WakeupReason::PowerButton;
   const bool isPersistedSleepWake = isSleepWake && !APP_STATE.showBootScreen;
 
@@ -975,6 +979,9 @@ void setup() {
     gpio.update();
   }
 
+  // A linked pair comes back linked after a sleep or restart (not after a crash or in recovery mode).
+  if (!rebootedFromPanic && !recoveryFirmwareMode) UnitLinkService::get().startFromSavedSide(renderer);
+
   allowSleepAt = millis() + 2000;
 }
 
@@ -985,6 +992,9 @@ void loop() {
 
   gpio.setSharedConfirmPowerShortPressEmitsPower(SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP);
   mappedInputManager.update();
+  touchlock::tick();
+  UnitLinkService::get().tick();
+  if (!deepSleepInProgress && UnitLinkService::get().takePeerSleep()) enterDeepSleep();
 
   // Bluetooth page turner, before the USB drive's early return: a card handed to USB stops the radio
   // before anything else.

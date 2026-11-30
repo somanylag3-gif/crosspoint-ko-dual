@@ -165,6 +165,10 @@ void forEachBaseSetting(SettingVisitor visit, void* context) {
     emit(SettingInfo::Enum(StrId::STR_SHOW_READER_MENU, &CrossPointSettings::showReaderMenu,
                            {StrId::STR_STATE_OFF, StrId::STR_STATE_TAP, StrId::STR_STATE_SWIPE_UP}, "tapForReaderMenu",
                            StrId::STR_CAT_CONTROLS));
+  // CrossPoint KO Dual: lock touch while a linked pair's case is closed (X4 Pro).
+  if (BoardConfig::hasHomeKey())
+    emit(SettingInfo::Toggle(StrId::STR_CASE_AUTO_LOCK, &CrossPointSettings::caseAutoLock, "caseAutoLock",
+                             StrId::STR_CAT_CONTROLS));
   if (!BoardConfig::hasTouch())
     emit(SettingInfo::Toggle(StrId::STR_FRONT_BTN_FOLLOW_ORIENTATION, &CrossPointSettings::frontButtonFollowOrientation,
                              "frontButtonFollowOrientation", StrId::STR_CAT_CONTROLS));

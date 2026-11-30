@@ -47,6 +47,14 @@ class HalEspNowLink : public unitlink::Port {
 
   // Signal strength (dBm) of the newest accepted packet, 0 when none.
   int lastRssi() const;
+  // Milliseconds since that packet arrived (UINT32_MAX when none has).
+  uint32_t lastRssiAgeMs() const;
+  // Counts the packets that set lastRssi(), so a caller can tell a new reading from one it already saw.
+  uint32_t rssiSamples() const;
+  // The radio was taken down under the link (ESP-NOW reports not initialised); end() + begin() brings it back.
+  bool radioDown() const;
+  // Waits up to `maxMs` until every packet handed to ESP-NOW has been sent (before deep sleep).
+  void flush(uint32_t maxMs = 200);
   uint32_t bytesSent() const;
   uint32_t bytesReceived() const;
   uint32_t packetsDropped() const;  // ring full, wrong sender or oversize

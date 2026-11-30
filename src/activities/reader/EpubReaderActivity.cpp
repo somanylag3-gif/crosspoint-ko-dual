@@ -60,6 +60,7 @@
 #include "util/BookmarkUtil.h"
 #include "util/ButtonNavigator.h"
 #include "util/ScreenshotUtil.h"
+#include "util/UnitLinkService.h"
 
 namespace {
 // The X4 Pro and X4 Classic carry the X4's panel but sit outside isXteinkDevice()
@@ -243,6 +244,7 @@ EpubReaderActivity::~EpubReaderActivity() {
   if (radioReleasedForBuild.load()) bleturner::afterPaint();
 
   if (footnoteDepth > 0 && epub) saveLinkStack();
+  if (linkBookAnnounced) UnitLinkService::get().setBook("", renderer);  // no book open any more
 
   section.reset();
   CLIPPINGS.unload();
@@ -604,10 +606,11 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
       currentPageVisibleOffset = section->getVisibleTextOffsetForPage(endPage);
     }
     if (clipping.action == ClippingResult::Action::Bookmark) {
-      addBookmark();
-      showBookmarkMessage = true;
-      bookmarkMessageTime = millis();
-      requestUpdate();
+      if (addBookmark()) {
+        showBookmarkMessage = true;
+        bookmarkMessageTime = millis();
+        requestUpdate();
+      }
       return;
     }
     if (clipping.action == ClippingResult::Action::Lookup) {
@@ -719,6 +722,7 @@ void EpubReaderActivity::loop() {
   }
 
   rememberBookOnceRendered();
+  serviceLink();
 
   // The radio stopped for a chapter build: once the render task has let go of the lock, that page
   // is on screen; once the build tick below has finished the chapter, no parser is left alive and
@@ -927,10 +931,11 @@ void EpubReaderActivity::loop() {
   if (confirmLongPressed) {
     switch (SETTINGS.longPressMenuFunction) {
       case CrossPointSettings::LP_MENU_BOOKMARK:
-        addBookmark();
-        showBookmarkMessage = true;
-        bookmarkMessageTime = millis();
-        requestUpdate();
+        if (addBookmark()) {
+          showBookmarkMessage = true;
+          bookmarkMessageTime = millis();
+          requestUpdate();
+        }
         break;
       case CrossPointSettings::LP_MENU_KOSYNC:
         if (launchKOReaderSync()) {
@@ -961,10 +966,11 @@ void EpubReaderActivity::loop() {
     switch (mappedInput.homeButtonAction()) {
       case HomeButtonAction::Bookmark:
         if (!showBookmarkMessage) {
-          addBookmark();
-          showBookmarkMessage = true;
-          bookmarkMessageTime = millis();
-          requestUpdate();
+          if (addBookmark()) {
+            showBookmarkMessage = true;
+            bookmarkMessageTime = millis();
+            requestUpdate();
+          }
         }
         return;
       case HomeButtonAction::Sync:
@@ -1072,6 +1078,12 @@ void EpubReaderActivity::loop() {
     return;
   }
   readingTimer.notifyInput();
+  if (linkFollower()) {
+    // The left unit turns the pages; the press goes there and the new position comes back.
+    UnitLinkService::get().linkSession().sendKey(
+        nextTriggered ? unitlink::KeyAction::NextPage : unitlink::KeyAction::PrevPage, millis());
+    return;
+  }
 
   if (handleEndOfBookPageTurn(prevTriggered, nextTriggered)) {
     return;
@@ -1148,6 +1160,16 @@ void EpubReaderActivity::jumpToPercent(int percent) {
       (spineSize == 0) ? 0.0f : static_cast<float>(targetSize - prevCumulative) / static_cast<float>(spineSize);
   pendingSpineProgress = std::clamp(pendingSpineProgress, 0.0f, 1.0f);
 
+  if (linkFollower()) {  // the left unit owns the position
+    unitlink::JumpRequest jump;
+    jump.spine = static_cast<uint16_t>(targetSpineIndex);
+    jump.kind = unitlink::JumpKind::Fraction;
+    jump.value = static_cast<uint32_t>(pendingSpineProgress * 1000000.0f);
+    UnitLinkService::get().linkSession().sendGoto(jump, millis());
+    requestUpdate();
+    return;
+  }
+
   {
     RenderLock lock;
     clearDeferredReposition();
@@ -1160,6 +1182,29 @@ void EpubReaderActivity::jumpToPercent(int percent) {
 }
 
 void EpubReaderActivity::applyProgressChange(const ProgressChangeResult& sync) {
+  if (linkFollower()) {
+    // The left unit owns the position: it jumps and the new position comes back.
+    unitlink::JumpRequest jump;
+    int spine = sync.spineIndex;
+    int page = std::max(0, sync.page);
+    if (sync.hasVisibleTextOffset) {
+      jump.kind = unitlink::JumpKind::Offset;
+      jump.value = static_cast<uint32_t>(sync.visibleTextOffset);
+    } else if (sync.hasSavedProgress) {
+      const int totalPages = section ? section->estimatedTotalPages() : cachedChapterTotalPageCount;
+      const CrossPointPosition mapped =
+          ProgressMapper::toCrossPoint(epub, {sync.xpath, sync.percentage}, renderer, currentSpineIndex, totalPages);
+      spine = mapped.spineIndex;
+      page = std::max(0, mapped.pageNumber);
+    }
+    if (spine >= 0 && spine < epub->getSpineItemsCount()) {
+      jump.spine = static_cast<uint16_t>(spine);
+      jump.page = static_cast<uint16_t>(std::min(page, 65535));
+      UnitLinkService::get().linkSession().sendGoto(jump, millis());
+    }
+    requestUpdate();
+    return;
+  }
   if (sync.hasVisibleTextOffset && sync.spineIndex >= 0 && sync.spineIndex < epub->getSpineItemsCount()) {
     RenderLock lock;
     clearDeferredReposition();
@@ -1256,6 +1301,13 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
               return;
             }
             const auto& chapterResult = std::get<ChapterResult>(result.data);
+            if (linkFollower()) {  // the left unit owns the position
+              unitlink::JumpRequest jump;
+              jump.spine = static_cast<uint16_t>(std::max(0, chapterResult.spineIndex));
+              UnitLinkService::get().linkSession().sendGoto(jump, millis());
+              requestUpdate();
+              return;
+            }
             RenderLock lock;
             clearDeferredReposition();
             currentSpineIndex = chapterResult.spineIndex;
@@ -1517,10 +1569,13 @@ bool EpubReaderActivity::pageTurn(bool isForwardTurn) {
     RenderLock lock;
     clearDeferredReposition();
   }
+  // The left unit of a linked pair shows two pages' worth (its page and the right unit's), so a turn moves two.
+  const int step = linkLeader() ? 2 : 1;
   if (isForwardTurn) {
-    if (section->currentPage < section->pageCount - 1 || section->isBuilding()) {
-      section->currentPage++;
+    if (section->currentPage + step <= section->pageCount - 1 || section->isBuilding()) {
+      section->currentPage += step;
       lastPageTurnTime = millis();
+      noteLinkPosition();
       return true;
     } else if (currentSpineIndex + 1 < epub->getSpineItemsCount()) {
       RenderLock lock;
@@ -1528,6 +1583,7 @@ bool EpubReaderActivity::pageTurn(bool isForwardTurn) {
       currentSpineIndex++;
       section.reset();
       lastPageTurnTime = millis();
+      noteLinkPosition();
       return true;
     } else {
       currentSpineIndex = epub->getSpineItemsCount();
@@ -1536,8 +1592,9 @@ bool EpubReaderActivity::pageTurn(bool isForwardTurn) {
     }
   } else {
     if (section->currentPage > 0) {
-      section->currentPage--;
+      section->currentPage = std::max(0, section->currentPage - step);
       lastPageTurnTime = millis();
+      noteLinkPosition();
       return true;
     } else if (currentSpineIndex > 0) {
       RenderLock lock;
@@ -1550,6 +1607,146 @@ bool EpubReaderActivity::pageTurn(bool isForwardTurn) {
     }
   }
   return false;
+}
+
+// ---- CrossPoint KO Dual: two-unit link (from crosspoint-diptyx, MIT) --------------------------------------------
+
+// The pair reads together only once it has linked: while the other unit is still being looked for, this unit reads on
+// its own (one page per turn, its own position). A link that drops for a moment (Lost) keeps the pair's behaviour, so
+// the pages do not jump back and forth.
+namespace {
+bool pairActive(unitlink::Role role) {
+  auto& link = UnitLinkService::get();
+  if (!link.running() || link.role() != role) return false;
+  const auto status = link.linkSession().status();
+  return status == unitlink::Status::Linked || status == unitlink::Status::Lost;
+}
+}  // namespace
+
+bool EpubReaderActivity::linkLeader() const { return pairActive(unitlink::Role::Left); }
+
+bool EpubReaderActivity::linkFollower() const { return pairActive(unitlink::Role::Right); }
+
+void EpubReaderActivity::announceLinkBook() {
+  if (epub) UnitLinkService::get().setBook(epub->getPath(), renderer);
+  linkBookAnnounced = true;
+}
+
+// The left unit's page is known: the loop task sends it on its next pass, while this unit is still drawing.
+void EpubReaderActivity::noteLinkPosition() {
+  if (!linkLeader() || !section) return;
+  linkPosition.store((static_cast<uint32_t>(currentSpineIndex) << 16) | static_cast<uint16_t>(section->currentPage));
+  linkPositionDirty.store(true);
+}
+
+// Runs in the loop task. Tells the link which book is open, sends the left unit's position and moves the right unit to
+// the page after the left unit's.
+void EpubReaderActivity::serviceLink() {
+  auto& link = UnitLinkService::get();
+  if (!link.running()) return;
+  if (!linkBookAnnounced) {
+    announceLinkBook();
+  } else if (millis() - linkLayoutCheckMs >= 1000) {
+    // Text settings changed here: the new layout hash makes the peer check again.
+    linkLayoutCheckMs = millis();
+    link.refreshLayout(renderer);
+  }
+  auto& session = link.linkSession();
+  // Sent first: a position noted before drawing goes out while this unit's panel is still refreshing.
+  if (linkLeader() && linkPositionDirty.exchange(false)) {
+    const uint32_t position = linkPosition.load();
+    session.publish(static_cast<uint16_t>(position >> 16), static_cast<uint16_t>(position & 0xFFFF), millis());
+  }
+  // A status popup is drawn over the page while the link is not up, so a change means the page must be drawn again.
+  if (link.settledStatusKey() != shownLinkKey) requestUpdate();
+  if (link.takeTextSettingsApplied()) applyReaderTextSettings();  // the other unit changed the text settings
+  if (link.takeNightApplied()) {
+    // Night mode flipped to follow the other unit. The overlay snapshot is stale, and a draw requested before this
+    // point may have restored it: draw the whole page again now that it is gone (seen on video: one unit stayed
+    // inverted for seconds until the next change).
+    discardOverlayPage();
+    requestUpdate();
+  }
+  if (linkFollower() && link.takeBookmarksUpdated()) {
+    const bool wasBookmarked = currentPageBookmarked;
+    {
+      RenderLock lock;
+      loadCachedBookmarks();
+    }
+    if (currentPageBookmarked != wasBookmarked && bookmarkAwaitingMs != 0) {
+      // The answer to a toggle made here: say what happened, as on the left unit.
+      bookmarkAwaitingMs = 0;
+      bookmarkRemoved = wasBookmarked;
+      showBookmarkMessage = true;
+      bookmarkMessageTime = millis();
+    }
+    if (currentPageBookmarked != wasBookmarked) requestUpdate();
+  }
+  if (bookmarkAwaitingMs != 0 && millis() - bookmarkAwaitingMs > 6000) bookmarkAwaitingMs = 0;
+  if (linkFollower()) {
+    automaticPageTurnActive = false;
+    unitlink::JumpRequest syncJump;
+    if (session.status() == unitlink::Status::Linked && link.takeSyncJump(syncJump)) {
+      session.sendGoto(syncJump, millis());
+    }
+    unitlink::PageState remote;
+    if (session.takeRemote(remote) && remote.spine < epub->getSpineItemsCount()) {
+      RenderLock lock;
+      const int target = static_cast<int>(remote.page) + 1;
+      if (remote.spine == currentSpineIndex && section) {
+        section->currentPage = target;
+      } else {
+        nextPageNumber = target;
+        currentSpineIndex = remote.spine;
+        section.reset();
+      }
+      requestUpdate();
+    }
+  } else {
+    unitlink::JumpRequest jump;
+    if (session.takeGoto(jump)) applyRemoteJump(jump);
+    unitlink::KeyAction key;
+    // One turn at a time: a turn already waiting would be overwritten by the next press, so the rest stay queued.
+    while (pendingManualTurn == 0 && session.takeKey(key)) {
+      if (key == unitlink::KeyAction::ToggleBookmark) {
+        addBookmark(/*pageDelta=*/1);  // the page the right unit shows
+      } else {
+        pendingManualTurn = key == unitlink::KeyAction::NextPage ? 1 : -1;
+      }
+    }
+  }
+}
+
+// The right unit picked a place (bookmark, chapter, percent): the left unit goes there and the right unit follows.
+void EpubReaderActivity::applyRemoteJump(const unitlink::JumpRequest& jump) {
+  if (!epub || jump.spine >= epub->getSpineItemsCount()) return;
+  RenderLock lock;
+  clearDeferredReposition();
+  const bool sameChapter = section && currentSpineIndex == jump.spine;
+  if (jump.kind == unitlink::JumpKind::Offset) {
+    if (sameChapter) {
+      const auto page = section->getPageForVisibleTextOffset(jump.value);
+      section->currentPage = page.value_or(jump.page);
+    } else {
+      currentSpineIndex = jump.spine;
+      pendingOffsetJump = jump.value;
+      nextPageNumber = jump.page;
+      section.reset();
+    }
+  } else if (jump.kind == unitlink::JumpKind::Fraction) {
+    pendingSpineProgress = std::clamp(static_cast<float>(jump.value) / 1000000.0f, 0.0f, 1.0f);
+    currentSpineIndex = jump.spine;
+    nextPageNumber = 0;
+    pendingPercentJump = true;
+    section.reset();
+  } else if (sameChapter) {
+    section->currentPage = jump.page;
+  } else {
+    currentSpineIndex = jump.spine;
+    nextPageNumber = jump.page;
+    section.reset();
+  }
+  requestUpdate();
 }
 
 bool EpubReaderActivity::skipPages(int amount) {
@@ -1689,6 +1886,9 @@ bool EpubReaderActivity::skipLoopDelay() {
 }
 
 void EpubReaderActivity::renderBook() {
+  // Noted before any early return: a path that skips the popup code below must still count as drawn for this status,
+  // or serviceLink() would ask for another draw on every loop pass.
+  if (auto& link = UnitLinkService::get(); link.running()) shownLinkKey = link.settledStatusKey();
   currentPageLinks.clear();
   if (!epub) return;
   // A radio start in flight takes ~50 KB while the stack comes up: the page waits for it rather than
@@ -1957,14 +2157,31 @@ void EpubReaderActivity::renderBook() {
     }
   }
 
+  // The right unit of a link shows the page after the left unit's: past the chapter's last page that is a blank page.
+  const bool followerPastEnd = linkFollower() && !section->isBuilding() && section->pageCount > 0 &&
+                               section->currentPage == static_cast<int>(section->pageCount);
   if (!section->isBuilding() && section->pageCount > 0 &&
-      section->currentPage >= static_cast<int>(section->pageCount)) {
+      section->currentPage >= static_cast<int>(section->pageCount) && !followerPastEnd) {
     section->currentPage = section->pageCount - 1;
   }
 
   applyDeferredReposition();
 
+  // The left unit of a link shows pages (0,1), (2,3), ... with the right unit: keep its page even whatever put it here
+  // (resume, jump, chapter end), and tell the right unit now, before drawing, so both units draw at the same time.
+  if (linkLeader() && !followerPastEnd) {
+    if ((section->currentPage & 1) && section->currentPage > 0) section->currentPage--;
+    noteLinkPosition();
+  }
+
   renderer.clearScreen();
+
+  if (followerPastEnd) {
+    renderStatusBar();
+    renderer.displayBuffer();
+    automaticPageTurnActive = false;
+    return;
+  }
 
   if (section->pageCount == 0) {
     LOG_DBG("ERS", "No pages to render");
@@ -2044,7 +2261,15 @@ void EpubReaderActivity::renderBook() {
   }
 
   if (showBookmarkMessage) {
-    GUI.drawPopup(renderer, bookmarkRemoved ? tr(STR_BOOKMARK_REMOVED) : tr(STR_BOOKMARK_ADDED));
+    GUI.drawPopup(renderer, bookmarkPopupText());
+  }
+
+  if (auto& link = UnitLinkService::get(); link.running()) {
+    shownLinkKey = link.settledStatusKey();
+    // Nothing while the other unit is still being looked for: this unit reads on its own until the pair links.
+    const auto status = link.linkSession().status();
+    if (status == unitlink::Status::Lost || status == unitlink::Status::Incompatible)
+      GUI.drawPopup(renderer, I18N.get(link.statusMessage()));
   }
 
   if (showDictionaryMessage) {
@@ -2959,6 +3184,15 @@ void EpubReaderActivity::handleOverlayInput() {
   const auto gotoSpine = [this](int target) {
     const int spineCount = epub->getSpineItemsCount();
     target = std::clamp(target, 0, spineCount - 1);
+    if (linkFollower()) {  // the left unit owns the position
+      if (target != currentSpineIndex) {
+        unitlink::JumpRequest jump;
+        jump.spine = static_cast<uint16_t>(target);
+        UnitLinkService::get().linkSession().sendGoto(jump, millis());
+      }
+      requestUpdate();
+      return;
+    }
     if (target != currentSpineIndex) {
       RenderLock lock;
       clearDeferredReposition();
@@ -3073,7 +3307,11 @@ void EpubReaderActivity::handleOverlayInput() {
       }
     } else if (overlay == Overlay::Contents) {
       const auto item = epub->getTocItem(panelIndex);
-      if (item.spineIndex != -1) {
+      if (item.spineIndex != -1 && linkFollower()) {  // the left unit owns the position
+        unitlink::JumpRequest jump;
+        jump.spine = static_cast<uint16_t>(item.spineIndex);
+        UnitLinkService::get().linkSession().sendGoto(jump, millis());
+      } else if (item.spineIndex != -1) {
         RenderLock lock;
         clearDeferredReposition();
         currentSpineIndex = item.spineIndex;
@@ -3354,10 +3592,11 @@ void EpubReaderActivity::activateMoreRow(int row) {
   if (action == MA::TOGGLE_BOOKMARK) {
     // No child activity here to trigger the re-render the list menu relies on:
     // show the same confirmation popup the long-press path does.
-    addBookmark();
-    showBookmarkMessage = true;
-    bookmarkMessageTime = millis();
-    requestUpdate();
+    if (addBookmark()) {
+      showBookmarkMessage = true;
+      bookmarkMessageTime = millis();
+      requestUpdate();
+    }
     return;
   }
   onReaderMenuConfirm(action);
@@ -3483,18 +3722,43 @@ void EpubReaderActivity::loadCachedBookmarks() {
   updateBookmarkFlag();
 }
 
-void EpubReaderActivity::addBookmark() {
-  if (!section || !epub) return;
+const char* EpubReaderActivity::bookmarkPopupText() const {
+  return bookmarkRemoved ? tr(STR_BOOKMARK_REMOVED) : tr(STR_BOOKMARK_ADDED);
+}
+
+bool EpubReaderActivity::addBookmark(const int pageDelta) {
+  if (linkFollower()) {
+    // The left unit keeps the bookmark file; the new file comes back and serviceLink() shows what happened.
+    if (UnitLinkService::get().linkSession().sendKey(unitlink::KeyAction::ToggleBookmark, millis())) {
+      bookmarkAwaitingMs = millis();
+    }
+    return false;
+  }
+  if (!section || !epub) return false;
   LOG_DBG("ERS", "Toggle bookmark at spine %d, page %d", currentSpineIndex, section ? section->currentPage : -1);
   int currentPage;
   int pageCount;
+  SavedProgressPosition progress;
+  std::string pageText;
+  std::optional<uint32_t> pageOffset;
   {
+    // For a page other than the current one (the right unit's, pageDelta 1) the section is pointed at it while the
+    // page's data is read.
     RenderLock lock;
     pageCount = section->estimatedTotalPages();
-    currentPage = section->currentPage;
+    const int shownPage = section->currentPage;
+    currentPage = shownPage + pageDelta;
+    if (currentPage < 0 || currentPage >= pageCount || currentPage >= static_cast<int>(section->pageCount)) {
+      return false;  // no such page (the right unit shows a blank one past the chapter's end)
+    }
+    section->currentPage = currentPage;
+    progress = ProgressMapper::toSavedProgress(epub, getCurrentPosition());
+    pageText = section->getTextFromSectionFile();
+    pageOffset = pageDelta == 0 && currentPageVisibleOffset.has_value()
+                     ? currentPageVisibleOffset
+                     : section->getVisibleTextOffsetForPage(static_cast<uint16_t>(currentPage));
+    section->currentPage = shownPage;
   }
-
-  SavedProgressPosition progress = ProgressMapper::toSavedProgress(epub, getCurrentPosition());
   const ProgressRange pageRange = getPageProgressRange(epub, currentSpineIndex, currentPage, pageCount);
 
   const size_t bookmarkCountBeforeToggle = cachedBookmarks.size();
@@ -3506,12 +3770,7 @@ void EpubReaderActivity::addBookmark() {
                         cachedBookmarks.end());
   if (cachedBookmarks.size() != bookmarkCountBeforeToggle) {
     bookmarkRemoved = true;
-    currentPageBookmarked = false;
   } else {
-    std::string pageText;
-    if (currentPage >= 0 && currentPage < pageCount) {
-      pageText = section->getTextFromSectionFile();
-    }
     BookmarkEntry entry;
     entry.percentage = progress.percentage;
     entry.xpath = progress.xpath;
@@ -3519,24 +3778,20 @@ void EpubReaderActivity::addBookmark() {
     entry.computedSpineIndex = currentSpineIndex;
     entry.computedChapterPageCount = pageCount;
     entry.computedChapterProgress = currentPage;
-    const std::optional<uint32_t> offset =
-        currentPageVisibleOffset.has_value() ? currentPageVisibleOffset
-        : (currentPage >= 0 && currentPage < section->pageCount)
-            ? section->getVisibleTextOffsetForPage(static_cast<uint16_t>(currentPage))
-            : std::nullopt;
-    if (offset.has_value()) {
-      entry.visibleTextOffset = *offset;
+    if (pageOffset.has_value()) {
+      entry.visibleTextOffset = *pageOffset;
       entry.hasVisibleTextOffset = true;
     }
     cachedBookmarks.insert(cachedBookmarks.begin(), entry);
     bookmarkRemoved = false;
-    currentPageBookmarked = true;
   }
+  updateBookmarkFlag();
 
   if (!BookmarkFile::save(epub->getPath(), cachedBookmarks)) {
     LOG_ERR("ERS", "Failed to save bookmarks");
   }
-  requestUpdate();
+  if (pageDelta == 0) requestUpdate();
+  return true;
 }
 
 void EpubReaderActivity::updateBookmarkFlag() {

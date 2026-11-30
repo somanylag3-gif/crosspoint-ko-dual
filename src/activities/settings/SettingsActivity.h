@@ -23,6 +23,8 @@ enum class SettingAction {
   Network,
   Bluetooth,
   ClearCache,
+  LinkUnit,  // CrossPoint KO Dual: pair with a second unit (ESP-NOW)
+  EndLink,
   CheckForUpdates,
   SdFirmwareUpdate,
   Language,

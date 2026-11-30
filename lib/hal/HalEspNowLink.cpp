@@ -27,6 +27,10 @@ bool peerIsLocked = false;
 uint8_t senderMac[ESP_NOW_ETH_ALEN] = {};
 bool haveSender = false;
 int rssiNow = 0;
+std::atomic<uint32_t> rssiAtMs{0};
+std::atomic<uint32_t> rssiSeq{0};
+std::atomic<int32_t> sendsInFlight{0};
+std::atomic<bool> radioBroken{false};
 
 std::atomic<bool> running{false};
 std::atomic<uint32_t> sentBytes{0};
@@ -53,6 +57,8 @@ void onReceive(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
       }
       if (info->rx_ctrl != nullptr) rssiNow = info->rx_ctrl->rssi;
       accepted = true;
+      rssiAtMs = millis();
+      rssiSeq++;
     }
   }
   portEXIT_CRITICAL(&rxLock);
@@ -64,6 +70,7 @@ void onReceive(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
 }
 
 void onSent(const esp_now_send_info_t*, esp_now_send_status_t status) {
+  if (sendsInFlight > 0) sendsInFlight--;
   // Broadcasts report success once on air; unicasts only after the peer's MAC-level acknowledgement.
   if (status != ESP_NOW_SEND_SUCCESS) sendFails++;
 }
@@ -122,6 +129,9 @@ bool HalEspNowLink::begin(uint8_t channel, size_t ringBytes) {
   receivedBytes = 0;
   dropped = 0;
   sendFails = 0;
+  rssiSeq = 0;
+  sendsInFlight = 0;
+  radioBroken = false;
 
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   esp_err_t err = esp_wifi_init(&cfg);
@@ -209,6 +219,13 @@ bool HalEspNowLink::localMac(uint8_t* out) const {
 }
 
 int HalEspNowLink::lastRssi() const { return rssiNow; }
+uint32_t HalEspNowLink::lastRssiAgeMs() const { return rssiNow == 0 ? UINT32_MAX : millis() - rssiAtMs.load(); }
+uint32_t HalEspNowLink::rssiSamples() const { return rssiSeq; }
+bool HalEspNowLink::radioDown() const { return radioBroken; }
+void HalEspNowLink::flush(uint32_t maxMs) {
+  const uint32_t start = millis();
+  while (running && sendsInFlight > 0 && millis() - start < maxMs) delay(2);
+}
 uint32_t HalEspNowLink::bytesSent() const { return sentBytes; }
 uint32_t HalEspNowLink::bytesReceived() const { return receivedBytes; }
 uint32_t HalEspNowLink::packetsDropped() const { return dropped; }
@@ -222,8 +239,10 @@ size_t HalEspNowLink::write(const uint8_t* data, size_t len) {
   if (err == ESP_ERR_ESPNOW_NOT_FOUND && peerIsLocked && addPeer(peerMac)) err = esp_now_send(to, data, len);
   if (err != ESP_OK) {
     sendFails++;
+    if (err == ESP_ERR_ESPNOW_NOT_INIT || err == ESP_ERR_ESPNOW_IF) radioBroken = true;
     return 0;
   }
+  sendsInFlight++;
   sentBytes += static_cast<uint32_t>(len);
   return len;
 }
