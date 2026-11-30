@@ -25,6 +25,8 @@
 #include <esp_heap_caps.h>
 #include <esp_wifi.h>
 #ifdef CROSSPOINT_DIAG_ESPNOW
+#include <esp_event.h>
+#include <esp_netif.h>
 #include <esp_now.h>
 #endif
 #include <time.h>
@@ -1075,6 +1077,39 @@ void loop() {
         WiFi.mode(WIFI_OFF);
         LOG_INF("DIAG", "espnow_off: esp_now_deinit=%d", static_cast<int>(deinitErr));
         printHeap("espnow_off after");
+      } else if (cmd == "ESPNOW_STEPS") {
+        // The same radio bring-up through plain ESP-IDF calls, without Arduino's WiFi.mode() (which also
+        // creates the lwIP station netif), printing the heap after every step. Use it from a fresh boot, before
+        // CMD:ESPNOW_ON, and stop it with CMD:ESPNOW_STEPS_OFF.
+        printHeap("steps start");
+        LOG_INF("DIAG", "steps esp_netif_init=%d", static_cast<int>(esp_netif_init()));
+        printHeap("steps after esp_netif_init");
+        LOG_INF("DIAG", "steps esp_event_loop_create_default=%d", static_cast<int>(esp_event_loop_create_default()));
+        printHeap("steps after event loop");
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        LOG_INF("DIAG",
+                "steps init cfg: static_rx=%d dynamic_rx=%d tx_type=%d dynamic_tx=%d static_tx=%d mgmt_sbuf=%d "
+                "ampdu_rx=%d ampdu_tx=%d",
+                cfg.static_rx_buf_num, cfg.dynamic_rx_buf_num, cfg.tx_buf_type, cfg.dynamic_tx_buf_num,
+                cfg.static_tx_buf_num, cfg.mgmt_sbuf_num, cfg.ampdu_rx_enable, cfg.ampdu_tx_enable);
+        LOG_INF("DIAG", "steps esp_wifi_init=%d", static_cast<int>(esp_wifi_init(&cfg)));
+        printHeap("steps after esp_wifi_init");
+        esp_wifi_set_storage(WIFI_STORAGE_RAM);
+        LOG_INF("DIAG", "steps esp_wifi_set_mode=%d", static_cast<int>(esp_wifi_set_mode(WIFI_MODE_STA)));
+        printHeap("steps after set_mode");
+        LOG_INF("DIAG", "steps esp_wifi_start=%d", static_cast<int>(esp_wifi_start()));
+        printHeap("steps after esp_wifi_start");
+        LOG_INF("DIAG", "steps set_channel=%d", static_cast<int>(esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE)));
+        LOG_INF("DIAG", "steps esp_now_init=%d", static_cast<int>(esp_now_init()));
+        printHeap("steps after esp_now_init");
+      } else if (cmd == "ESPNOW_STEPS_OFF") {
+        printHeap("steps_off start");
+        LOG_INF("DIAG", "steps_off esp_now_deinit=%d", static_cast<int>(esp_now_deinit()));
+        printHeap("steps_off after esp_now_deinit");
+        LOG_INF("DIAG", "steps_off esp_wifi_stop=%d", static_cast<int>(esp_wifi_stop()));
+        printHeap("steps_off after esp_wifi_stop");
+        LOG_INF("DIAG", "steps_off esp_wifi_deinit=%d", static_cast<int>(esp_wifi_deinit()));
+        printHeap("steps_off after esp_wifi_deinit");
       }
 #endif
     }
