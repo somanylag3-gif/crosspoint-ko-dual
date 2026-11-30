@@ -48,10 +48,14 @@ class AnkiStorage {
   bool readCard(const CardRef& ref);
   // Combined study covers every deck of `language`; otherwise only `selectedDeck`.
   bool refill(int selectedDeck, bool combined, Language language, int32_t today);
-  bool next(CardRef& ref);
+  // `nowMs` is a monotonic millisecond clock (millis() on the device). A card answered Again comes back once
+  // AGAIN_DELAY_MS has passed; until then other cards are served.
+  bool next(CardRef& ref, uint32_t nowMs);
   // The seed picks this session's card order among cards due the same day.
   void resetSession(uint32_t shuffleSeed);
-  bool answered(const CardRef& ref, Rating rating);
+  bool answered(const CardRef& ref, Rating rating, uint32_t nowMs);
+  // Same-day relearning delay after a confirmed Again (Anki's first learning step).
+  static constexpr uint32_t AGAIN_DELAY_MS = 60u * 1000u;
   LoadResult load(const char* deckId, bool combined, uint64_t id, ReviewState& state);
   bool commit(const char* deckId, bool combined, const ReviewState& before, const ReviewState& after);
   LoadResult calendar(ReviewState& state);
@@ -63,12 +67,15 @@ class AnkiStorage {
   size_t queued = 0;
   size_t cursor = 0;
   uint32_t seed = 0;
-  static constexpr size_t REPEAT_GAP = 5;
+  // Cards answered Again and not yet due again, oldest first. A card pushed out when it is full keeps its durable
+  // pendingAgain flag, so the next refill serves it again (earlier than the delay).
+  static constexpr size_t MAX_DEFERRED = 16;
   struct DeferredCard {
     CardRef ref;
-    uint8_t remaining = 0;
+    uint32_t readyAtMs = 0;
+    bool released = false;  // served without waiting: a complete scan found no other card
   };
-  DeferredCard deferred[REPEAT_GAP + 1]{};
+  DeferredCard deferred[MAX_DEFERRED]{};
   size_t deferredCount = 0;
   bool isDeferred(const CardRef& ref) const;
   bool inspectDeck(Deck& deck);

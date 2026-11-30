@@ -92,7 +92,7 @@ The host comparison uses that exact package version. Retention is 0.9, fuzz is
 disabled, FSRS due intervals are integral days (ties to even), minimum 1 and maximum
 36,500. Again and Good map to ratings 1 and 3. Same-day reviews use the FSRS-6
 short-term stability equation. Timed minute-based steps are disabled; the
-card-order relearning policy below is separate from the FSRS due date.
+one-minute same-day relearning delay below is separate from the FSRS due date.
 Review cards are ordered by due day; new cards follow. Cards due on the same
 day, and all new cards, are shuffled: each date confirmation picks a random
 session seed (`esp_random()`), and a SplitMix64 hash of seed, deck index and
@@ -308,29 +308,34 @@ font package. Each face has the same 43,447-glyph coverage, including Japanese
 and Hangul. Do not replace them with a deck-only character subset: future decks
 need broad coverage. Font files stay on SD and are not embedded in firmware.
 
-## Card-order same-day relearning
+## Same-day relearning: one-minute delay (CrossPoint KO Dual)
 
-A confirmed Again updates FSRS and durably sets `pendingAgain`, then places the
-card behind five *other confirmed card evaluations*. Reveals, page changes,
-selection changes and Back do not count. The same card is not counted among
-its own five. When ready, the oldest eligible repeat is served before the next
-ordinary queued card. Another Again repeats this policy. Confirming Good
-clears the pending flag and uses FSRS's future due day (at least tomorrow).
-Every confirmed evaluation updates stability/difficulty and review counters;
-same-day success is not treated as a multi-day retention interval.
+Changed from UI v7, which repeated an Again card after five other confirmed
+evaluations. A confirmed Again updates FSRS and durably sets `pendingAgain`, then
+holds the card back for `AnkiStorage::AGAIN_DELAY_MS` (60 s, Anki's first
+learning step) on the device's millisecond clock (`millis()`). Other cards are
+served meanwhile, however many are answered. Once the minute has passed, the
+oldest ready repeat is served before the next ordinary queued card. Another
+Again starts a new minute. Confirming Good clears the pending flag and uses
+FSRS's future due day (at least tomorrow). Every confirmed evaluation updates
+stability/difficulty and review counters; same-day success is not treated as a
+multi-day retention interval. The delay is a signed `millis()` difference, so it
+survives the 49-day wrap.
 
 If a complete deck scan finds no other eligible cards, unfinished repeats are
-released early; a lone Again card can return immediately. Only six delayed card
-references are held in RAM; durable per-card flags are the recovery source.
-Reopening study clears the in-memory spacing counts and reconstructs unfinished
-repeats during the normal streaming scan, so a repeat may appear sooner after
-restart. Pending repeats stay pending if the manual date advances. Separate
+released early rather than showing a wait screen; a lone Again card can return
+immediately. Up to 16 waiting cards are held in RAM; when a 17th Again arrives,
+the oldest wait is dropped and that card returns through its durable flag on the
+next refill (earlier than a minute). Durable per-card flags are the recovery
+source. Reopening study (or waking from sleep, which restarts the clock) clears
+the in-memory waits and reconstructs unfinished repeats during the normal
+streaming scan, so a repeat may appear sooner after restart. Pending repeats stay pending if the manual date advances. Separate
 decks and Combined study keep separate repeat state with their existing
 progress paths. No per-day progress reset, wall clock or timer is introduced.
 
 Before device acceptance, check native Japanese/Hangul strokes; long meanings
 and examples across all pages; the example boundary in all orientations;
-Again + five confirmed other evaluations; fewer-than-five remaining cards;
+Again returning after one minute (not earlier) with other cards answered meanwhile; a lone remaining card;
 repeated Again; restart before recheck; Good removal; profile isolation; legacy
 progress upgrade and power cuts; repeated Anki/reader transitions and C3 heap;
 shuffled order within a due day, a new order after date re-confirmation, and

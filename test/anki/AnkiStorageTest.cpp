@@ -14,6 +14,8 @@
 
 int main(int argc, char** argv) {
   using namespace anki;
+  // Stands in for millis(): the repeat delay is measured on this clock.
+  uint32_t clockMs = 1000;
   assert(argc == 4);
   testSdRoot = std::filesystem::absolute(argv[1]);
   assert(!std::filesystem::exists(testSdRoot));
@@ -32,7 +34,7 @@ int main(int argc, char** argv) {
   assert(testProgressExists == 0 && testIndexSeeks == 2 && testIndexReads == (641 + 7) / 8 + (2898 + 7) / 8);
   CardRef ref;
   int cards = 0;
-  while (storage.next(ref)) {
+  while (storage.next(ref, clockMs)) {
     assert(storage.readCard(ref));
     for (int i = 0; i < 5; ++i) assert(storage.card->fields[i] && *storage.card->fields[i]);
     ++cards;
@@ -43,7 +45,7 @@ int main(int argc, char** argv) {
     storage.resetSession(seed);
     assert(storage.refill(-1, true, Language::Japanese, 100));
     size_t count = 0;
-    while (storage.next(out[count])) ++count;
+    while (storage.next(out[count], clockMs)) ++count;
     assert(count == QUEUE_WINDOW);
   };
   CardRef orderA[QUEUE_WINDOW], orderB[QUEUE_WINDOW], orderC[QUEUE_WINDOW];
@@ -118,36 +120,46 @@ int main(int argc, char** argv) {
   assert(!storage.confirmDate(199));
   assert(storage.confirmDate(201));
   assert(storage.calendar(state) == LoadResult::Valid && state.lastDay == 201 && state.sequence == 2);
-  // Real queue: five other committed evaluations before repeating Again.
+  // Real queue: an Again card waits AGAIN_DELAY_MS on the clock, however many other cards are answered meanwhile,
+  // then comes back ahead of the next ordinary card.
   storage.resetSession(1u);
   assert(storage.refill(0, false, Language::Japanese, 300));
   CardRef repeated;
-  assert(storage.next(repeated));
+  assert(storage.next(repeated, clockMs));
   ReviewState prior, rated;
   assert(storage.load(storage.decks[repeated.deck].id, false, repeated.id, prior) == LoadResult::Missing);
   assert(schedule(prior, 300, Rating::Again, rated));
   assert(storage.commit(storage.decks[repeated.deck].id, false, prior, rated));
-  assert(storage.answered(repeated, Rating::Again));
-  for (int i = 0; i < 5; ++i) {
+  const uint32_t againAt = clockMs;
+  assert(storage.answered(repeated, Rating::Again, clockMs));
+  for (int i = 0; i < 10; ++i) {
+    clockMs += 5000;  // ten answers, 50 s in all: still inside the delay
     CardRef other;
-    assert(storage.next(other) && other.id != repeated.id);
+    assert(storage.next(other, clockMs) && other.id != repeated.id);
     assert(storage.load(storage.decks[other.deck].id, false, other.id, prior) == LoadResult::Missing);
     assert(schedule(prior, 300, Rating::Good, rated));
     assert(storage.commit(storage.decks[other.deck].id, false, prior, rated));
-    assert(storage.answered(other, Rating::Good));
+    assert(storage.answered(other, Rating::Good, clockMs));
   }
   CardRef again;
-  assert(storage.next(again) && again.id == repeated.id);
+  clockMs = againAt + AnkiStorage::AGAIN_DELAY_MS - 1;
+  assert(storage.next(again, clockMs) && again.id != repeated.id);  // one millisecond early: an ordinary card
+  assert(storage.load(storage.decks[again.deck].id, false, again.id, prior) == LoadResult::Missing);
+  assert(schedule(prior, 300, Rating::Good, rated));
+  assert(storage.commit(storage.decks[again.deck].id, false, prior, rated));
+  assert(storage.answered(again, Rating::Good, clockMs));
+  clockMs = againAt + AnkiStorage::AGAIN_DELAY_MS;
+  assert(storage.next(again, clockMs) && again.id == repeated.id);
   assert(storage.load(storage.decks[again.deck].id, false, again.id, prior) == LoadResult::Valid && prior.pendingAgain);
   assert(schedule(prior, 300, Rating::Good, rated) && !rated.pendingAgain);
   assert(storage.commit(storage.decks[again.deck].id, false, prior, rated));
-  assert(storage.answered(again, Rating::Good));
+  assert(storage.answered(again, Rating::Good, clockMs));
   storage.resetSession(2u);
   assert(storage.refill(0, false, Language::Japanese, 300));
-  while (storage.next(again)) assert(again.id != repeated.id);
+  while (storage.next(again, clockMs)) assert(again.id != repeated.id);
   // A restart reconstructs unfinished repeats from durable card state.
   assert(storage.refill(0, false, Language::Japanese, 301));
-  assert(storage.next(again));
+  assert(storage.next(again, clockMs));
   assert(storage.load(storage.decks[again.deck].id, false, again.id, prior) != LoadResult::Error);
   assert(schedule(prior, 301, Rating::Again, rated));
   assert(storage.commit(storage.decks[again.deck].id, false, prior, rated));
@@ -155,7 +167,7 @@ int main(int argc, char** argv) {
   storage.resetSession(3u);
   assert(storage.refill(0, false, Language::Japanese, 301));
   bool found = false;
-  while (storage.next(again))
+  while (storage.next(again, clockMs))
     if (again.id == unfinished.id) found = true;
   assert(found);
   // Due day still leads: shuffling only reorders cards due the same day.
@@ -163,11 +175,12 @@ int main(int argc, char** argv) {
     storage.resetSession(0xabc0u + trial);
     assert(storage.refill(0, false, Language::Japanese, 301));
     int32_t previousDue = INT32_MIN;
-    while (storage.next(again)) {
+    while (storage.next(again, clockMs)) {
       assert(again.due >= previousDue);
       previousDue = again.due;
     }
-    assert(storage.refill(0, false, Language::Japanese, 301) && storage.next(again) && again.id == unfinished.id);
+    assert(storage.refill(0, false, Language::Japanese, 301) && storage.next(again, clockMs) &&
+           again.id == unfinished.id);
   }
   assert(storage.load(storage.decks[unfinished.deck].id, true, unfinished.id, prior) == LoadResult::Missing);
   // Enumeration faults cannot classify saved due/future/pending cards as new.
@@ -189,21 +202,38 @@ int main(int argc, char** argv) {
   // When no other cards remain, the bounded queue releases an unfinished repeat early.
   AnkiStorage exhausted;
   assert(exhausted.initialize());
-  assert(exhausted.answered(unfinished, Rating::Again));
-  assert(!exhausted.next(again));
+  assert(exhausted.answered(unfinished, Rating::Again, clockMs));
+  assert(!exhausted.next(again, clockMs));
   assert(exhausted.refill(-1, true, Language::Japanese, 301));
-  assert(exhausted.next(again) && again.id == unfinished.id);
+  assert(exhausted.next(again, clockMs) && again.id == unfinished.id);
   storage.resetSession(5u);
   assert(storage.refill(0, true, Language::Japanese, 302));
+  // 150 Agains, one every 2 s: about 30 waits overlap, so the 16-entry wait list overflows (the oldest is dropped
+  // and returns through its durable flag), and cards whose minute has passed come back.
+  int repeatsServed = 0;
   for (int i = 0; i < 150; ++i) {
-    if (!storage.next(again)) {
+    clockMs += 2000;
+    if (!storage.next(again, clockMs)) {
       assert(storage.refill(0, true, Language::Japanese, 302));
-      assert(storage.next(again));
+      assert(storage.next(again, clockMs));
     }
     assert(storage.load(storage.decks[again.deck].id, true, again.id, prior) != LoadResult::Error);
+    if (prior.pendingAgain) ++repeatsServed;
     assert(schedule(prior, 302, Rating::Again, rated));
     assert(storage.commit(storage.decks[again.deck].id, true, prior, rated));
-    assert(storage.answered(again, Rating::Again));
+    assert(storage.answered(again, Rating::Again, clockMs));
+  }
+  assert(repeatsServed > 0);
+  // The delay is measured with a signed difference, so it survives the 49-day millis() wrap.
+  {
+    AnkiStorage wrap;
+    assert(wrap.initialize());
+    CardRef card = unfinished;
+    const uint32_t nearWrap = UINT32_MAX - 10000;
+    assert(wrap.answered(card, Rating::Again, nearWrap));
+    CardRef out;
+    assert(!wrap.next(out, nearWrap + 20000));  // wrapped, 20 s later: not yet due, and no queued cards
+    assert(wrap.next(out, nearWrap + AnkiStorage::AGAIN_DELAY_MS) && out.id == card.id);
   }
   const auto firstDeck = testSdRoot / "Anki/decks" / storage.decks[0].folder;
   std::filesystem::copy(firstDeck, testSdRoot / "Anki/decks/extra", std::filesystem::copy_options::recursive);
@@ -238,7 +268,7 @@ int main(int argc, char** argv) {
   storage.resetSession(6u);
   assert(storage.refill(english, false, Language::English, 400));
   int englishCards = 0, withoutTranslation = 0;
-  while (storage.next(again)) {
+  while (storage.next(again, clockMs)) {
     assert(again.deck == english && storage.readCard(again));
     assert(*storage.card->fields[0] && !*storage.card->fields[1] && *storage.card->fields[2] &&
            *storage.card->fields[3]);
@@ -250,14 +280,14 @@ int main(int argc, char** argv) {
   storage.resetSession(7u);
   assert(storage.refill(-1, true, Language::English, 400));
   englishCards = 0;
-  while (storage.next(again)) {
+  while (storage.next(again, clockMs)) {
     assert(again.deck == english);
     ++englishCards;
   }
   assert(englishCards == 3);
   storage.resetSession(8u);
   assert(storage.refill(-1, true, Language::Japanese, 400));
-  while (storage.next(again)) assert(again.deck != english);
+  while (storage.next(again, clockMs)) assert(again.deck != english);
   // A Japanese deck still requires every field; unknown or non-string languages are rejected.
   const auto englishManifest = englishDeck / "manifest.json";
   std::ifstream englishInput(englishManifest, std::ios::binary);

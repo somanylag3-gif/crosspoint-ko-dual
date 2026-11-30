@@ -384,9 +384,9 @@ bool AnkiStorage::refill(int selectedDeck, bool combined, Language language, int
       }
     }
   }
-  // A complete scan found no other cards: let unfinished repeats run early.
+  // A complete scan found no other cards: let unfinished repeats run early rather than make the reader wait.
   if (!queued)
-    for (size_t i = 0; i < deferredCount; ++i) deferred[i].remaining = 0;
+    for (size_t i = 0; i < deferredCount; ++i) deferred[i].released = true;
   return true;
 }
 void AnkiStorage::resetSession(uint32_t shuffleSeed) {
@@ -398,22 +398,26 @@ bool AnkiStorage::isDeferred(const CardRef& ref) const {
     if (deferred[i].ref.id == ref.id && deferred[i].ref.deck == ref.deck) return true;
   return false;
 }
-bool AnkiStorage::answered(const CardRef& ref, Rating rating) {
+bool AnkiStorage::answered(const CardRef& ref, Rating rating, uint32_t nowMs) {
   if (rating != Rating::Again && rating != Rating::Good) return false;
-  for (size_t i = 0; i < deferredCount; ++i)
-    if (deferred[i].remaining) --deferred[i].remaining;
   if (rating == Rating::Again) {
-    if (deferredCount == REPEAT_GAP + 1 || isDeferred(ref)) {
+    if (isDeferred(ref)) {  // a waiting card is never served, so it cannot be answered
       LOG_ERR("ANKI", "Repeat queue invariant failed");
       return false;
     }
-    deferred[deferredCount++] = {ref, REPEAT_GAP};
+    if (deferredCount == MAX_DEFERRED) {
+      // Full: drop the oldest wait. Its durable pendingAgain flag brings it back on the next refill.
+      for (size_t j = 1; j < deferredCount; ++j) deferred[j - 1] = deferred[j];
+      --deferredCount;
+    }
+    deferred[deferredCount++] = {ref, nowMs + AGAIN_DELAY_MS, false};
   }
   return true;
 }
-bool AnkiStorage::next(CardRef& ref) {
+bool AnkiStorage::next(CardRef& ref, uint32_t nowMs) {
   for (size_t i = 0; i < deferredCount; ++i) {
-    if (deferred[i].remaining) continue;
+    // Signed difference: correct across the 49-day millis() wrap.
+    if (!deferred[i].released && static_cast<int32_t>(nowMs - deferred[i].readyAtMs) < 0) continue;
     ref = deferred[i].ref;
     for (size_t j = i + 1; j < deferredCount; ++j) deferred[j - 1] = deferred[j];
     --deferredCount;

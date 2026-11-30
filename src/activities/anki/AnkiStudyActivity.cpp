@@ -239,9 +239,9 @@ void AnkiStudyActivity::drawAnswerField(int field, int top, int rows, int lineHe
 bool AnkiStudyActivity::advance() {
   saveFailed = false;
   control.reset();
-  if (!storage.next(current)) {
+  if (!storage.next(current, millis())) {
     if (!storage.refill(selectedDeck, combined, language, today)) return false;
-    if (!storage.next(current)) {
+    if (!storage.next(current, millis())) {
       view = View::Done;
       return true;
     }
@@ -337,7 +337,7 @@ void AnkiStudyActivity::loop() {
             requestUpdate();
             return;
           }
-          if (!storage.answered(current, rating)) {
+          if (!storage.answered(current, rating, millis())) {
             fail();
             requestUpdate();
             return;
