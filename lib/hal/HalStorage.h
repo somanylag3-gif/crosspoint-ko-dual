@@ -121,6 +121,8 @@ class HalFile : public Print {
   void rewindDirectory();
   bool close();
   HalFile openNextFile();
+  // Distinguishes clean directory EOF from a filesystem read error.
+  bool hasError() const;
   bool isOpen() const;
   operator bool() const;
 };

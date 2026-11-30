@@ -70,7 +70,7 @@ struct ProgressLine {
 };
 
 constexpr int MAX_RECENT_BOOKS = 4;
-constexpr int MAX_MENU_ITEMS = 5;  // Four core actions plus optional OPDS.
+constexpr int MAX_MENU_ITEMS = 6;  // Five core actions plus optional OPDS.
 
 inline int positive(const int value) { return std::max(1, value); }
 
@@ -122,7 +122,7 @@ inline Geometry calculate(const int screenWidth, const int screenHeight, const F
   auto headerHeight = [&]() { return std::max(preferredHeaderHeight, stackedHeaderHeight()); };
 
   // Recent books and Syntax error are packed at fixed font-derived line
-  // spacing. Menu rows use one fixed cadence for all four or five actions.
+  // spacing. Menu rows use one fixed cadence for all five or six actions.
   // When larger SD system fonts leave less room, reduce decorative gaps first.
   auto requiredHeight = [&]() {
     const int recentStep = bodyLine + recentLineGap + progressLine + recentBlockGap;

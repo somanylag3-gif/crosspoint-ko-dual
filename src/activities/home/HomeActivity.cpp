@@ -23,18 +23,16 @@
 #include "MappedInputManager.h"
 #include "OpdsServerStore.h"
 #include "RecentBooksStore.h"
+#include "activities/anki/AnkiLibraryActivity.h"
 #include "components/UITheme.h"
 #include "components/themes/dos/DosTheme.h"
 #include "fontIds.h"
 #include "util/BookProgress.h"
 
 int HomeActivity::getMenuItemCount() const {
-  int count = 4;  // File Browser, Library, File transfer, Settings
+  int count = homeMenuActionCount(hasLibrarySlot());
   if (!recentBooks.empty()) {
     count += recentBooks.size();
-  }
-  if (hasLibrarySlot()) {
-    count++;
   }
   return count;
 }
@@ -352,6 +350,13 @@ void HomeActivity::loop() {
       case HomeMenuItem::FILE_TRANSFER:
         onFileTransferOpen();
         break;
+      case HomeMenuItem::ANKI:
+        if (auto activity = makeUniqueNoThrow<AnkiLibraryActivity>(renderer, mappedInput)) {
+          activityManager.replaceActivity(std::move(activity));
+        } else {
+          LOG_ERR("HOME", "OOM: AnkiLibraryActivity");
+        }
+        break;
       case HomeMenuItem::SETTINGS_MENU:
         onSettingsOpen();
         break;
@@ -579,9 +584,9 @@ void HomeActivity::render(RenderLock&&) {
   }
 
   // Build menu items dynamically
-  std::vector<const char*> menuItems = {tr(STR_BROWSE_FILES), tr(STR_LIBRARY), tr(STR_FILE_TRANSFER),
+  std::vector<const char*> menuItems = {tr(STR_BROWSE_FILES), tr(STR_LIBRARY), tr(STR_ANKI), tr(STR_FILE_TRANSFER),
                                         tr(STR_SETTINGS_TITLE)};
-  std::vector<UIIcon> menuIcons = {Folder, Library, Transfer, Settings};
+  std::vector<UIIcon> menuIcons = {Folder, Library, Book, Transfer, Settings};
 
   if (hasLibrarySlot()) {
     menuItems.insert(menuItems.begin() + 2, hasPlugins ? tr(STR_PLUGINS) : tr(STR_OPDS_BROWSER));

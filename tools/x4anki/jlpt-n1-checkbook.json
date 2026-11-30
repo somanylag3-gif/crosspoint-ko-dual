@@ -1,0 +1,11 @@
+{
+  "deck_id": "jlpt-n1-checkbook",
+  "title": "JLPT N1 체크북 전체 단어",
+  "fields": {
+    "word": "단어",
+    "reading": "루비",
+    "meaning": "의미",
+    "examples": "예문"
+  },
+  "kana_reading_fallback": true
+}

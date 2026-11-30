@@ -1,0 +1,280 @@
+#include "../../src/anki/AnkiStorage.h"
+
+#ifdef NDEBUG
+#error "Anki host tests require assertions enabled (-UNDEBUG)"
+#endif
+
+#include <algorithm>
+#include <cassert>
+#include <climits>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+int main(int argc, char** argv) {
+  using namespace anki;
+  assert(argc == 4);
+  testSdRoot = std::filesystem::absolute(argv[1]);
+  assert(!std::filesystem::exists(testSdRoot));
+  std::filesystem::create_directories(testSdRoot);
+  AnkiStorage storage;
+  assert(storage.initialize());
+  std::filesystem::create_directories(testSdRoot / "Anki/decks");
+  for (const auto& entry : std::filesystem::directory_iterator(argv[2])) {
+    std::filesystem::copy(entry.path(), testSdRoot / "Anki/decks" / entry.path().filename(),
+                          std::filesystem::copy_options::recursive);
+  }
+  assert(storage.discover() && storage.deckCount == 2 && storage.rejected == 0);
+  assert(storage.decks[0].count + storage.decks[1].count == 3539);
+  testProgressExists = testIndexSeeks = testIndexReads = 0;
+  assert(storage.refill(-1, true, Language::Japanese, 100));
+  assert(testProgressExists == 0 && testIndexSeeks == 2 && testIndexReads == (641 + 7) / 8 + (2898 + 7) / 8);
+  CardRef ref;
+  int cards = 0;
+  while (storage.next(ref)) {
+    assert(storage.readCard(ref));
+    for (int i = 0; i < 5; ++i) assert(storage.card->fields[i] && *storage.card->fields[i]);
+    ++cards;
+  }
+  assert(cards == QUEUE_WINDOW);
+  // Session shuffle: whole-deck sample, both decks mixed, stable per seed, new per session.
+  auto window = [&](uint32_t seed, CardRef* out) {
+    storage.resetSession(seed);
+    assert(storage.refill(-1, true, Language::Japanese, 100));
+    size_t count = 0;
+    while (storage.next(out[count])) ++count;
+    assert(count == QUEUE_WINDOW);
+  };
+  CardRef orderA[QUEUE_WINDOW], orderB[QUEUE_WINDOW], orderC[QUEUE_WINDOW];
+  window(0x1234u, orderA);
+  window(0x1234u, orderB);
+  window(0x9876u, orderC);
+  int fromDeck[2]{}, ascending = 0, sameAsOther = 0;
+  uint32_t highestIndex = 0;
+  for (size_t i = 0; i < QUEUE_WINDOW; ++i) {
+    assert(orderA[i].id == orderB[i].id && orderA[i].deck == orderB[i].deck);
+    if (orderA[i].id == orderC[i].id) ++sameAsOther;
+    ++fromDeck[orderA[i].deck];
+    highestIndex = std::max(highestIndex, orderA[i].index);
+    if (i && orderA[i].deck == orderA[i - 1].deck && orderA[i].id > orderA[i - 1].id) ++ascending;
+  }
+  assert(fromDeck[0] > 0 && fromDeck[1] > 0);
+  assert(highestIndex > 1000);
+  assert(ascending < 48);
+  assert(sameAsOther < 8);
+  ReviewState state, first, second;
+  assert(storage.load("a", false, 123, state) == LoadResult::Missing);
+  assert(schedule(state, 100, Rating::Good, first));
+  for (size_t prefix = 0; prefix < STATE_BYTES; ++prefix) {
+    testWriteLimit = prefix;
+    assert(!storage.commit("a", false, state, first));
+    ReviewState check;
+    assert(storage.load("a", false, 123, check) == LoadResult::Missing);
+  }
+  testWriteLimit = SIZE_MAX;
+  assert(storage.commit("a", false, state, first));
+  assert(storage.commit("a", false, state, first));  // retry is idempotent
+  assert(storage.load("a", false, 123, state) == LoadResult::Valid && state.reviews == 1);
+  assert(storage.load("a", true, 123, state) == LoadResult::Missing);
+  assert(storage.load("b", false, 123, state) == LoadResult::Missing);
+  assert(schedule(first, first.dueDay, Rating::Again, second));
+  for (size_t prefix = 0; prefix < STATE_BYTES; ++prefix) {
+    testWriteLimit = prefix;
+    assert(!storage.commit("a", false, first, second));
+    assert(storage.load("a", false, 123, state) == LoadResult::Valid && state.sequence == 1);
+  }
+  testWriteLimit = SIZE_MAX;
+  assert(storage.commit("a", false, first, second));
+  assert(storage.load("a", false, 123, state) == LoadResult::Valid && state.sequence == 2);
+  assert(!storage.commit("a", false, first, first));  // invalid version
+  const auto path = testSdRoot / "Anki/progress/individual/a/123.bin";
+  // A torn latest slot recovers the preceding complete commit.
+  std::filesystem::resize_file(path, 70);
+  assert(storage.load("a", false, 123, state) == LoadResult::Valid && state.sequence == 1);
+  // An unrecognizable existing file is an error, never a fresh card.
+  std::filesystem::resize_file(path, 5);
+  assert(storage.load("a", false, 123, state) == LoadResult::Error);
+  // Lazy v1 -> v2 upgrade keeps counters and the preceding valid slot.
+  const auto legacyPath = testSdRoot / "Anki/progress/individual/a/456.bin";
+  uint8_t legacyBytes[STATE_BYTES];
+  first.cardId = 456;
+  first.pendingAgain = false;
+  encodeState(first, legacyBytes);
+  std::memcpy(legacyBytes, "X4PRG1\0", 8);
+  write32(legacyBytes + 60, crc32(legacyBytes, 60));
+  std::ofstream legacyFile(legacyPath, std::ios::binary);
+  legacyFile.write(reinterpret_cast<const char*>(legacyBytes), STATE_BYTES);
+  legacyFile.close();
+  assert(storage.load("a", false, 456, state) == LoadResult::Valid && state.sequence == 1 && !state.pendingAgain);
+  assert(schedule(state, state.dueDay, Rating::Again, second));
+  assert(storage.commit("a", false, state, second));
+  assert(storage.load("a", false, 456, state) == LoadResult::Valid && state.sequence == 2 && state.pendingAgain);
+  std::filesystem::resize_file(legacyPath, 70);
+  assert(storage.load("a", false, 456, state) == LoadResult::Valid && state.sequence == 1 && !state.pendingAgain);
+  assert(storage.calendar(state) == LoadResult::Missing);
+  assert(storage.confirmDate(200));
+  assert(storage.confirmDate(200));
+  assert(!storage.confirmDate(199));
+  assert(storage.confirmDate(201));
+  assert(storage.calendar(state) == LoadResult::Valid && state.lastDay == 201 && state.sequence == 2);
+  // Real queue: five other committed evaluations before repeating Again.
+  storage.resetSession(1u);
+  assert(storage.refill(0, false, Language::Japanese, 300));
+  CardRef repeated;
+  assert(storage.next(repeated));
+  ReviewState prior, rated;
+  assert(storage.load(storage.decks[repeated.deck].id, false, repeated.id, prior) == LoadResult::Missing);
+  assert(schedule(prior, 300, Rating::Again, rated));
+  assert(storage.commit(storage.decks[repeated.deck].id, false, prior, rated));
+  assert(storage.answered(repeated, Rating::Again));
+  for (int i = 0; i < 5; ++i) {
+    CardRef other;
+    assert(storage.next(other) && other.id != repeated.id);
+    assert(storage.load(storage.decks[other.deck].id, false, other.id, prior) == LoadResult::Missing);
+    assert(schedule(prior, 300, Rating::Good, rated));
+    assert(storage.commit(storage.decks[other.deck].id, false, prior, rated));
+    assert(storage.answered(other, Rating::Good));
+  }
+  CardRef again;
+  assert(storage.next(again) && again.id == repeated.id);
+  assert(storage.load(storage.decks[again.deck].id, false, again.id, prior) == LoadResult::Valid && prior.pendingAgain);
+  assert(schedule(prior, 300, Rating::Good, rated) && !rated.pendingAgain);
+  assert(storage.commit(storage.decks[again.deck].id, false, prior, rated));
+  assert(storage.answered(again, Rating::Good));
+  storage.resetSession(2u);
+  assert(storage.refill(0, false, Language::Japanese, 300));
+  while (storage.next(again)) assert(again.id != repeated.id);
+  // A restart reconstructs unfinished repeats from durable card state.
+  assert(storage.refill(0, false, Language::Japanese, 301));
+  assert(storage.next(again));
+  assert(storage.load(storage.decks[again.deck].id, false, again.id, prior) != LoadResult::Error);
+  assert(schedule(prior, 301, Rating::Again, rated));
+  assert(storage.commit(storage.decks[again.deck].id, false, prior, rated));
+  const CardRef unfinished = again;
+  storage.resetSession(3u);
+  assert(storage.refill(0, false, Language::Japanese, 301));
+  bool found = false;
+  while (storage.next(again))
+    if (again.id == unfinished.id) found = true;
+  assert(found);
+  // Due day still leads: shuffling only reorders cards due the same day.
+  for (uint32_t trial = 0; trial < 8; ++trial) {
+    storage.resetSession(0xabc0u + trial);
+    assert(storage.refill(0, false, Language::Japanese, 301));
+    int32_t previousDue = INT32_MIN;
+    while (storage.next(again)) {
+      assert(again.due >= previousDue);
+      previousDue = again.due;
+    }
+    assert(storage.refill(0, false, Language::Japanese, 301) && storage.next(again) && again.id == unfinished.id);
+  }
+  assert(storage.load(storage.decks[unfinished.deck].id, true, unfinished.id, prior) == LoadResult::Missing);
+  // Enumeration faults cannot classify saved due/future/pending cards as new.
+  testFailNameRead = true;
+  assert(!storage.refill(0, false, Language::Japanese, 301));
+  testFailNameRead = false;
+  testFailDirectoryRead = true;
+  assert(!storage.refill(0, false, Language::Japanese, 301));
+  testFailDirectoryRead = false;
+  assert(storage.load(storage.decks[unfinished.deck].id, false, unfinished.id, prior) == LoadResult::Valid &&
+         prior.pendingAgain);
+  // A directory named like active progress must still fail, never look like a new card.
+  const auto badProgress = testSdRoot / "Anki/progress/combined" / storage.decks[unfinished.deck].id /
+                           (std::to_string(unfinished.id) + ".bin");
+  std::filesystem::create_directories(badProgress);
+  storage.resetSession(4u);
+  assert(!storage.refill(0, true, Language::Japanese, 301));
+  std::filesystem::remove(badProgress);
+  // When no other cards remain, the bounded queue releases an unfinished repeat early.
+  AnkiStorage exhausted;
+  assert(exhausted.initialize());
+  assert(exhausted.answered(unfinished, Rating::Again));
+  assert(!exhausted.next(again));
+  assert(exhausted.refill(-1, true, Language::Japanese, 301));
+  assert(exhausted.next(again) && again.id == unfinished.id);
+  storage.resetSession(5u);
+  assert(storage.refill(0, true, Language::Japanese, 302));
+  for (int i = 0; i < 150; ++i) {
+    if (!storage.next(again)) {
+      assert(storage.refill(0, true, Language::Japanese, 302));
+      assert(storage.next(again));
+    }
+    assert(storage.load(storage.decks[again.deck].id, true, again.id, prior) != LoadResult::Error);
+    assert(schedule(prior, 302, Rating::Again, rated));
+    assert(storage.commit(storage.decks[again.deck].id, true, prior, rated));
+    assert(storage.answered(again, Rating::Again));
+  }
+  const auto firstDeck = testSdRoot / "Anki/decks" / storage.decks[0].folder;
+  std::filesystem::copy(firstDeck, testSdRoot / "Anki/decks/extra", std::filesystem::copy_options::recursive);
+  const auto extraManifest = testSdRoot / "Anki/decks/extra/manifest.json";
+  std::ifstream input(extraManifest, std::ios::binary);
+  std::string manifest((std::istreambuf_iterator<char>(input)), {});
+  input.close();
+  const auto position = manifest.find(storage.decks[0].id);
+  assert(position != std::string::npos);
+  manifest.replace(position, std::strlen(storage.decks[0].id), "third-deck");
+  std::ofstream changed(extraManifest, std::ios::binary | std::ios::trunc);
+  changed << manifest;
+  changed.close();
+  assert(storage.discover() && storage.deckCount == 3 && storage.rejected == 0);
+  assert(storage.calendar(state) == LoadResult::Valid && state.lastDay == 201 && state.sequence == 2);
+  std::filesystem::copy(firstDeck, testSdRoot / "Anki/decks/duplicate", std::filesystem::copy_options::recursive);
+  assert(storage.discover() && storage.deckCount == 2 && storage.rejected == 2);
+  // English deck: no reading, optional translation, own combined set.
+  std::filesystem::remove_all(testSdRoot / "Anki/decks/extra");
+  std::filesystem::remove_all(testSdRoot / "Anki/decks/duplicate");
+  const auto englishDeck = testSdRoot / "Anki/decks/english";
+  std::filesystem::copy(argv[3], englishDeck, std::filesystem::copy_options::recursive);
+  assert(storage.discover() && storage.deckCount == 3 && storage.rejected == 0);
+  int english = -1;
+  for (size_t d = 0; d < storage.deckCount; ++d) {
+    if (storage.decks[d].language == Language::English) {
+      assert(english < 0);
+      english = static_cast<int>(d);
+    }
+  }
+  assert(english >= 0 && storage.decks[english].count == 3);
+  storage.resetSession(6u);
+  assert(storage.refill(english, false, Language::English, 400));
+  int englishCards = 0, withoutTranslation = 0;
+  while (storage.next(again)) {
+    assert(again.deck == english && storage.readCard(again));
+    assert(*storage.card->fields[0] && !*storage.card->fields[1] && *storage.card->fields[2] &&
+           *storage.card->fields[3]);
+    if (!*storage.card->fields[4]) ++withoutTranslation;
+    ++englishCards;
+  }
+  assert(englishCards == 3 && withoutTranslation == 1);
+  // Combined study stays inside one language.
+  storage.resetSession(7u);
+  assert(storage.refill(-1, true, Language::English, 400));
+  englishCards = 0;
+  while (storage.next(again)) {
+    assert(again.deck == english);
+    ++englishCards;
+  }
+  assert(englishCards == 3);
+  storage.resetSession(8u);
+  assert(storage.refill(-1, true, Language::Japanese, 400));
+  while (storage.next(again)) assert(again.deck != english);
+  // A Japanese deck still requires every field; unknown or non-string languages are rejected.
+  const auto englishManifest = englishDeck / "manifest.json";
+  std::ifstream englishInput(englishManifest, std::ios::binary);
+  const std::string englishText((std::istreambuf_iterator<char>(englishInput)), {});
+  englishInput.close();
+  for (const char* language : {"\"ja\"", "\"fr\"", "null", "7"}) {
+    std::string mutated = englishText;
+    const auto at = mutated.find("\"en\"");
+    assert(at != std::string::npos);
+    mutated.replace(at, 4, language);
+    std::ofstream out(englishManifest, std::ios::binary | std::ios::trunc);
+    out << mutated;
+    out.close();
+    assert(storage.discover() && storage.deckCount == 2 && storage.rejected == 1);
+  }
+  std::puts(
+      "PASS: English deck (no reading, optional translation, per-language combined); real 3539-card decks, bounded "
+      "queue, ID collision, independent profiles/decks, retries, 128 torn-write "
+      "boundaries, corruption, calendar");
+}
