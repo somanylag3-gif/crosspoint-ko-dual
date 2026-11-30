@@ -306,6 +306,45 @@ bool AnkiStorage::confirmDate(int32_t day) {
   return Storage.ensureDirectoryExists("/Anki/progress") && commitPath("/Anki/progress/calendar.bin", before, after);
 }
 
+bool AnkiStorage::beginDay(int selectedDeck, bool combined, Language language, int32_t today) {
+  newToday = 0;
+  daily = {};
+  if (combined) {
+    std::snprintf(dailyPath, sizeof(dailyPath), "/Anki/progress/daily/combined/%s.bin",
+                  language == Language::English ? "en" : "ja");
+  } else {
+    if (selectedDeck < 0 || static_cast<size_t>(selectedDeck) >= deckCount) return false;
+    std::snprintf(dailyPath, sizeof(dailyPath), "/Anki/progress/daily/individual/%s.bin", decks[selectedDeck].id);
+  }
+  const auto loaded = loadPath(dailyPath, 0, daily);
+  if (loaded == LoadResult::Error) {
+    // Like card progress: an unrecognizable file is an error, never a silent reset to zero.
+    LOG_ERR("ANKI", "Daily new-card counter unreadable: %s", dailyPath);
+    return false;
+  }
+  if (loaded == LoadResult::Valid && daily.lastDay > today) return false;  // a later day was already counted
+  if (loaded == LoadResult::Valid && daily.lastDay == today) newToday = daily.reviews;
+  return true;
+}
+
+bool AnkiStorage::countNewCard(int32_t today) {
+  if (!dailyPath[0]) return false;
+  ReviewState after = daily;
+  after.cardId = 0;
+  after.stability = after.difficulty = 1;
+  after.lastDay = today;
+  after.dueDay = today + 1;
+  after.reviews = (daily.sequence != 0 && daily.lastDay == today) ? daily.reviews + 1 : 1;
+  ++after.sequence;
+  char folder[160];
+  std::snprintf(folder, sizeof(folder), "%s", dailyPath);
+  if (char* slash = std::strrchr(folder, '/')) *slash = 0;
+  if (!Storage.ensureDirectoryExists(folder) || !commitPath(dailyPath, daily, after)) return false;
+  daily = after;
+  newToday = after.reviews;
+  return true;
+}
+
 // SplitMix64 finalizer: a stable per-session permutation of card IDs, so every
 // streaming refill agrees on the order without storing a shuffled list.
 uint64_t AnkiStorage::shuffleKey(const CardRef& ref) const {
@@ -372,6 +411,7 @@ bool AnkiStorage::refill(int selectedDeck, bool combined, Language language, int
       const auto status = filter.mayContain(ref.id) ? load(decks[d].id, combined, ref.id, state) : LoadResult::Missing;
       if (status == LoadResult::Error || (status == LoadResult::Valid && state.lastDay > today)) return false;
       if (isDeferred(ref) || (status == LoadResult::Valid && state.dueDay > today && !state.pendingAgain)) continue;
+      if (status == LoadResult::Missing && !newCardAllowed()) continue;  // today's new cards are used up
       ref.due = status == LoadResult::Missing ? INT32_MAX : state.dueDay;
       // Most cards miss a full window; one comparison rejects them.
       if (queued == QUEUE_WINDOW && !earlier(ref, queue[QUEUE_WINDOW - 1])) continue;
@@ -392,6 +432,10 @@ bool AnkiStorage::refill(int selectedDeck, bool combined, Language language, int
 void AnkiStorage::resetSession(uint32_t shuffleSeed) {
   queued = cursor = deferredCount = 0;
   seed = shuffleSeed;
+  // A new session has no daily limit until beginDay() names its profile and date.
+  dailyPath[0] = 0;
+  daily = {};
+  newToday = 0;
 }
 bool AnkiStorage::isDeferred(const CardRef& ref) const {
   for (size_t i = 0; i < deferredCount; ++i)
@@ -425,6 +469,8 @@ bool AnkiStorage::next(CardRef& ref, uint32_t nowMs) {
   }
   while (cursor < queued) {
     ref = queue[cursor++];
+    // A new card queued before the limit was reached is skipped once it is (new cards have due == INT32_MAX).
+    if (ref.due == INT32_MAX && !newCardAllowed()) continue;
     if (!isDeferred(ref)) return true;
   }
   return false;

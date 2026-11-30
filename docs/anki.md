@@ -103,6 +103,29 @@ is needed. A new
 date confirmation gives a new order. Progress files are unchanged.
 There are no subcategories or separate Today review menu.
 
+### Daily new-card limit (CrossPoint KO Dual)
+
+**Default: no limit**, as in UI v7 (`AnkiStorage::newCardsPerDay =
+NEW_CARDS_UNLIMITED`). There is no settings entry yet; a later one can offer e.g.
+20 (Anki's default), 50 or 100. New cards are counted even while unlimited, so a
+limit chosen later applies to the cards already introduced that day.
+
+When a limit is set, at most that many new cards are introduced per study
+profile and day: each single deck, and Combined study of each language, has its
+own count, matching their independent progress. A card
+counts when its first evaluation is committed; Again repeats and later reviews of
+it do not count again. Once the limit is reached, refills skip unstudied cards and
+already-queued new cards are passed over, so only due reviews and pending repeats
+remain; when those run out the existing "done" screen appears. The day is the
+confirmed study date. The count is stored like the calendar (two 64-byte slots,
+CRC, readback) in `/Anki/progress/daily/individual/<deck_id>.bin` and
+`/Anki/progress/daily/combined/<ja|en>.bin`, so it survives restarts and resets
+on the next confirmed date. A count recorded for a later date blocks an earlier
+date, and an unreadable counter is an error, never a silent reset. Card progress
+files and their format are unchanged; v7 firmware ignores the new files. A failed
+counter write after a successful answer is logged and only lets that day pass the
+limit; it never blocks study.
+
 The queue holds only the next 64 card references. Once consumed, a streaming
 scan refills it. This bounds RAM for additional decks but trades memory for SD
 reads; scan/transition latency and energy must be measured on the X4.

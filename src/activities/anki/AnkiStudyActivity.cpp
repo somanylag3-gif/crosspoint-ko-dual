@@ -314,7 +314,9 @@ void AnkiStudyActivity::loop() {
           fail();
         } else {
           storage.resetSession(esp_random());
-          if (!storage.refill(selectedDeck, combined, language, today) || !advance()) fail();
+          if (!storage.beginDay(selectedDeck, combined, language, today) ||
+              !storage.refill(selectedDeck, combined, language, today) || !advance())
+            fail();
         }
       }
       requestUpdate();
@@ -342,6 +344,11 @@ void AnkiStudyActivity::loop() {
             requestUpdate();
             return;
           }
+          // First evaluation of a new card: count it against today's limit. The answer itself is already saved,
+          // so a failed counter write only lets this day go past the limit; it does not block study.
+          if (state.reviews == 0 && !storage.countNewCard(today))
+            LOG_ERR("ANKI", "Daily new-card counter not saved (%u today)",
+                    static_cast<unsigned>(storage.newCardsToday()));
           // Keep the current glass while preparing; publish only the next card.
           if (!advance()) fail();
         }

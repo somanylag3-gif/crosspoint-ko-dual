@@ -235,6 +235,64 @@ int main(int argc, char** argv) {
     assert(!wrap.next(out, nearWrap + 20000));  // wrapped, 20 s later: not yet due, and no queued cards
     assert(wrap.next(out, nearWrap + AnkiStorage::AGAIN_DELAY_MS) && out.id == card.id);
   }
+  // Daily new-card limit (here set to 20; the default is unlimited): first evaluations per profile and day,
+  // durable, reset on the next day.
+  {
+    const int deck = 1;  // the 2,898-card deck: plenty of untouched cards on day 500
+    assert(storage.newCardsPerDay == AnkiStorage::NEW_CARDS_UNLIMITED);
+    storage.newCardsPerDay = 20;
+    storage.resetSession(9u);
+    assert(storage.beginDay(deck, false, Language::Japanese, 500) && storage.newCardsToday() == 0);
+    assert(storage.refill(deck, false, Language::Japanese, 500));
+    uint32_t introduced = 0, reviewed = 0;
+    for (int i = 0; i < 200; ++i) {
+      clockMs += 61000;  // past every repeat delay: Again cards may come back
+      if (!storage.next(again, clockMs)) {
+        assert(storage.refill(deck, false, Language::Japanese, 500));
+        if (!storage.next(again, clockMs)) break;
+      }
+      const auto status = storage.load(storage.decks[again.deck].id, false, again.id, prior);
+      assert(status != LoadResult::Error);
+      const bool isNew = status == LoadResult::Missing;
+      if (isNew) assert(storage.newCardAllowed());  // never served once the limit is reached
+      const Rating rating = (i % 3 == 0) ? Rating::Again : Rating::Good;
+      assert(schedule(prior, 500, rating, rated));
+      assert(storage.commit(storage.decks[again.deck].id, false, prior, rated));
+      assert(storage.answered(again, rating, clockMs));
+      if (isNew) {
+        assert(storage.countNewCard(500));
+        ++introduced;
+      } else {
+        ++reviewed;
+      }
+    }
+    assert(introduced == 20 && !storage.newCardAllowed());
+    assert(reviewed > 0);  // the Again cards came back after their minute without counting again
+    // The count survives a restart on the same day and resets on the next.
+    AnkiStorage later;
+    assert(later.initialize() && later.discover());
+    assert(later.beginDay(deck, false, Language::Japanese, 500) && later.newCardsToday() == 20);
+    assert(later.beginDay(deck, false, Language::Japanese, 501) && later.newCardsToday() == 0);
+    // Each profile has its own count: another deck and Combined study start the day at zero.
+    assert(later.beginDay(0, false, Language::Japanese, 500) && later.newCardsToday() == 0);
+    assert(later.beginDay(-1, true, Language::Japanese, 500) && later.newCardsToday() == 0);
+    // A count from a later day blocks an earlier date; an unreadable file is an error, not a reset.
+    assert(!later.beginDay(deck, false, Language::Japanese, 499));
+    const auto counter = testSdRoot / "Anki/progress/daily/individual" / (std::string(storage.decks[deck].id) + ".bin");
+    assert(std::filesystem::exists(counter));
+    std::filesystem::resize_file(counter, 5);
+    assert(!later.beginDay(deck, false, Language::Japanese, 500));
+    std::filesystem::remove(counter);
+    // Unlimited (the default) still counts, so a limit chosen later knows the day's cards.
+    assert(later.newCardsPerDay == AnkiStorage::NEW_CARDS_UNLIMITED);
+    assert(later.beginDay(deck, false, Language::Japanese, 502));
+    for (int i = 0; i < 25; ++i) assert(later.newCardAllowed() && later.countNewCard(502));
+    assert(later.newCardsToday() == 25 && later.newCardAllowed());
+    later.newCardsPerDay = 20;
+    assert(!later.newCardAllowed());
+    std::filesystem::remove(counter);
+    storage.newCardsPerDay = AnkiStorage::NEW_CARDS_UNLIMITED;
+  }
   const auto firstDeck = testSdRoot / "Anki/decks" / storage.decks[0].folder;
   std::filesystem::copy(firstDeck, testSdRoot / "Anki/decks/extra", std::filesystem::copy_options::recursive);
   const auto extraManifest = testSdRoot / "Anki/decks/extra/manifest.json";

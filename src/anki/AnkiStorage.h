@@ -61,12 +61,27 @@ class AnkiStorage {
   LoadResult calendar(ReviewState& state);
   bool confirmDate(int32_t day);
 
+  // Daily new-card limit, per study profile (a single deck, or Combined study of one language), like Anki's
+  // per-deck "new cards/day". Call beginDay() once the date is confirmed, before refill(). A card counts as new
+  // when its first evaluation is committed; later repeats of it do not count again. The count is kept even while
+  // unlimited, so a limit chosen later applies to the cards already introduced that day.
+  static constexpr uint32_t NEW_CARDS_UNLIMITED = 0;
+  uint32_t newCardsPerDay = NEW_CARDS_UNLIMITED;  // default: no limit, as in UI v7
+  bool beginDay(int selectedDeck, bool combined, Language language, int32_t today);
+  bool newCardAllowed() const { return newCardsPerDay == NEW_CARDS_UNLIMITED || newToday < newCardsPerDay; }
+  uint32_t newCardsToday() const { return newToday; }
+  // Records one more new card for `today` (durably, same two-slot format as the calendar).
+  bool countNewCard(int32_t today);
+
  private:
   std::unique_ptr<uint8_t[]> scratch;
   std::unique_ptr<CardRef[]> queue;
   size_t queued = 0;
   size_t cursor = 0;
   uint32_t seed = 0;
+  char dailyPath[160]{};
+  ReviewState daily{};  // lastDay = counted day, reviews = new cards that day, sequence = slot version
+  uint32_t newToday = 0;
   // Cards answered Again and not yet due again, oldest first. A card pushed out when it is full keeps its durable
   // pendingAgain flag, so the next refill serves it again (earlier than the delay).
   static constexpr size_t MAX_DEFERRED = 16;
