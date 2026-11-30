@@ -12,15 +12,31 @@ struct Rect;
 
 class AnkiStudyActivity final : public Activity {
  public:
+  enum class Mode { Single, Left, Right };
   AnkiStudyActivity(GfxRenderer& renderer, MappedInputManager& input, anki::AnkiStorage& storage, int selectedDeck,
-                    bool combined, anki::Language language);
+                    bool combined, anki::Language language, Mode mode = Mode::Single);
+  ~AnkiStudyActivity() override;
   void onEnter() override;
   void onExit() override;
   void loop() override;
   void render(RenderLock&&) override;
+  bool preventAutoSleep() override;
 
  private:
-  enum class View { Date, Study, Done, Error, Loading };
+  enum class View { Date, Study, Done, Error, Loading, Waiting };
+  struct Link;
+  std::unique_ptr<Link> link;
+  const Mode mode;
+  bool awaitingPeerSave = false;
+  bool linkWasUp = false;
+  uint32_t lastSaveFailure = 0;
+  uint32_t peerSessionToken = 0;
+  uint32_t lastRemoteActivity = 0;
+  bool remoteSavePending = false;
+  bool startLink();
+  bool pollLink();
+  void publishCard();
+  void studyAction(MappedInputManager::Button action);
   struct Line {
     uint16_t start = 0;
     uint16_t length = 0;

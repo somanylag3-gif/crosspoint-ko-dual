@@ -55,6 +55,20 @@ python lib/EpdFont/scripts/ttf_to_epdfont.py Japanese 12 NotoSansCJKjp-Regular.o
 
 ## Date and buttons
 
+The instructions below describe Single mode. Link builds (`x4-link` and `x4pro-link`)
+also provide a study-mode row at the end of the Anki library: select it to cycle
+Single / Dual left / Dual right, then open the matching deck or Combined profile.
+In Dual mode only the left confirms the date and schedules cards; it keeps the
+question visible. The right waits for Reveal, displays its local answer, and forwards
+ratings to the left. Each screen pages locally. Both devices require protocol 8.
+The left waits for the right's validated SD write before advancing. Back can end
+that wait, leaving the local saved record without guaranteeing the peer copy.
+Pending storage keeps the devices awake; accepted remote study events refresh
+inactivity, while ordinary link heartbeats do not. See the
+[dual implementation and device-test notes](ko-dual/anki-dual-design.md#current-implementation-protocol-8)
+for setup, restart behavior and current recovery limits. Actual two-device UI/radio
+and peak memory tests remain required.
+
 Confirm the manual study date, displayed as `YY/MM/DD`, at session start.
 Left/Right select one of six digits; Up/Down change it. The stored century is
 preserved (20xx on first use); only the final two year digits are editable;

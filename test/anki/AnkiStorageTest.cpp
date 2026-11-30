@@ -361,6 +361,49 @@ int main(int argc, char** argv) {
     out.close();
     assert(storage.discover() && storage.deckCount == 2 && storage.rejected == 1);
   }
+  std::puts("Checking remote state install, sequence gaps, retries, conflicts and torn writes");
+  {
+    const auto& deck = storage.decks[0];
+    storage.resetSession(123);
+    assert(storage.refill(0, true, deck.language, 1000));
+    CardRef remoteCard;
+    assert(storage.next(remoteCard, clockMs));
+    CardRef found;
+    assert(storage.findCard(deck.fingerprint, remoteCard.id, found));
+    assert(found.id == remoteCard.id && found.index == remoteCard.index && found.deck == 0);
+    assert(!storage.findCard(deck.fingerprint, 0, found));
+    ReviewState previous, remote;
+    assert(storage.load(deck.id, true, remoteCard.id, previous) != LoadResult::Error);
+    assert(schedule(previous, 1000, Rating::Good, remote));
+    // A follower may have missed earlier sessions, but never replaces newer local state.
+    remote.sequence += 4;
+    remote.reviews += 4;
+    uint8_t bytes[STATE_BYTES];
+    encodeState(remote, bytes);
+    for (size_t prefix = 0; prefix < STATE_BYTES; ++prefix) {
+      testWriteLimit = prefix;
+      assert(!storage.installRemote(deck.fingerprint, true, bytes));
+      ReviewState check;
+      assert(storage.load(deck.id, true, remoteCard.id, check) != LoadResult::Error);
+      assert(check.sequence == previous.sequence);
+    }
+    testWriteLimit = SIZE_MAX;
+    assert(storage.installRemote(deck.fingerprint, true, bytes));
+    assert(storage.installRemote(deck.fingerprint, true, bytes));
+    assert(storage.load(deck.id, true, remoteCard.id, previous) == LoadResult::Valid);
+    assert(previous.sequence == remote.sequence);
+    auto conflicting = remote;
+    conflicting.stability += 1;
+    encodeState(conflicting, bytes);
+    assert(!storage.installRemote(deck.fingerprint, true, bytes));
+    assert(schedule(remote, remote.dueDay, Rating::Good, conflicting));
+    assert(storage.commit(deck.id, true, remote, conflicting));
+    encodeState(remote, bytes);
+    assert(!storage.installRemote(deck.fingerprint, true, bytes));
+    bytes[60] ^= 1;
+    assert(!storage.installRemote(deck.fingerprint, true, bytes));
+    assert(storage.profileHash(0, false, deck.language) != storage.profileHash(-1, true, deck.language));
+  }
   std::puts(
       "PASS: English deck (no reading, optional translation, per-language combined); real 3539-card decks, bounded "
       "queue, ID collision, independent profiles/decks, retries, 128 torn-write "

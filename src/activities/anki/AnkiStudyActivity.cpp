@@ -7,11 +7,16 @@
 #include <Memory.h>
 #include <Utf8.h>
 #include <esp_random.h>
+#ifdef UNITLINK_ESPNOW
+#include <HalEspNowLink.h>
+#include <UnitLinkSession.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 
+#include "anki/RemoteSaveRetry.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
@@ -30,9 +35,31 @@ constexpr const char* WORD_FONT_PATHS[anki::LANGUAGE_COUNT][3] = {
     {"/Anki/fonts/English_36.epdfont", "/Anki/fonts/English_30.epdfont", "/Anki/fonts/English_24.epdfont"}};
 }  // namespace
 
+struct AnkiStudyActivity::Link {
+#ifdef UNITLINK_ESPNOW
+  HalEspNowLink port;
+  unitlink::Session session{port};
+  bool ownsRadio = false;
+  ~Link() {
+    if (ownsRadio) {
+      session.stop();
+      port.end();
+      port.unlockPeer();
+    }
+  }
+#endif
+};
+
+AnkiStudyActivity::~AnkiStudyActivity() = default;
+bool AnkiStudyActivity::preventAutoSleep() {
+  // Accepted study events briefly refresh the main loop's inactivity timer; heartbeats do not.
+  return link && (awaitingPeerSave || remoteSavePending || millis() - lastRemoteActivity < 1000);
+}
+
 AnkiStudyActivity::AnkiStudyActivity(GfxRenderer& renderer, MappedInputManager& input, anki::AnkiStorage& storage,
-                                     int selectedDeck, bool combined, anki::Language language)
+                                     int selectedDeck, bool combined, anki::Language language, Mode mode)
     : Activity("AnkiStudy", renderer, input),
+      mode(mode),
       storage(storage),
       selectedDeck(selectedDeck),
       combined(combined),
@@ -91,10 +118,18 @@ void AnkiStudyActivity::onEnter() {
     return;
   }
   if (result == anki::LoadResult::Valid) anki::formatDate(state.lastDay, date, sizeof(date));
+  if (mode != Mode::Single) {
+    if (!startLink()) {
+      fail();
+      return;
+    }
+    if (mode == Mode::Right) view = View::Waiting;
+  }
   releasedAt = millis();
   requestUpdate();
 }
 void AnkiStudyActivity::onExit() {
+  link.reset();
   for (int i = loadedWordFonts - 1; i >= 0; --i) {
     renderer.removeFont(FONT_ID - 1 - i);
     wordFonts[i].reset();
@@ -114,6 +149,8 @@ bool AnkiStudyActivity::allUp() const {
 }
 void AnkiStudyActivity::fail() {
   LOG_ERR("ANKI", "Study stopped: deck/font/date/progress I/O or validation error");
+  link.reset();
+  awaitingPeerSave = false;
   view = View::Error;
   requestUpdate();
 }
@@ -264,7 +301,176 @@ bool AnkiStudyActivity::advance() {
   view = View::Study;
   return layout();
 }
+
+bool AnkiStudyActivity::startLink() {
+#ifdef UNITLINK_ESPNOW
+  link = makeUniqueNoThrow<Link>();
+  if (!link) {
+    LOG_ERR("ANKI", "OOM: link session (%u bytes)", unsigned(sizeof(Link)));
+    return false;
+  }
+  if (link->port.active() || !link->port.begin()) {
+    LOG_ERR("ANKI", "Radio unavailable: %s", link->port.lastError());
+    link.reset();
+    return false;
+  }
+  link->ownsRadio = true;
+  unitlink::Config config;
+  config.role = mode == Mode::Left ? unitlink::Role::Left : unitlink::Role::Right;
+  config.bookId = storage.profileHash(selectedDeck, combined, language);
+  config.ankiStorageAck = true;
+  config.sessionToken = esp_random() | 1u;
+  link->session.start(config, millis());
+  lastRemoteActivity = millis();
+  return true;
+#else
+  return false;
+#endif
+}
+
+void AnkiStudyActivity::publishCard() {
+#ifdef UNITLINK_ESPNOW
+  if (!link || mode != Mode::Left) return;
+  unitlink::AnkiCard card;
+  card.day = today;
+  card.flags = combined ? unitlink::ANKI_COMBINED : 0;
+  if (view == View::Study) {
+    card.deckHash = storage.decks[current.deck].fingerprint;
+    card.cardId = current.id;
+    card.face = control.face == anki::Face::Answer ? unitlink::AnkiFace::Answer : unitlink::AnkiFace::Question;
+    if (control.selected == anki::Rating::Again) card.flags |= unitlink::ANKI_AGAIN_SELECTED;
+    if (control.selected == anki::Rating::Good) card.flags |= unitlink::ANKI_GOOD_SELECTED;
+  }
+  link->session.publishAnkiCard(card, millis());
+#endif
+}
+
+bool AnkiStudyActivity::pollLink() {
+#ifdef UNITLINK_ESPNOW
+  if (!link) return false;
+  auto& session = link->session;
+  session.update(millis());
+  const bool up = session.isLinked();
+  if (up && !link->port.peerLocked()) {
+    uint8_t peer[6];
+    if (link->port.lastSender(peer)) link->port.lockPeer(peer);
+  }
+  RenderLock lock;
+  if (session.status() == unitlink::Status::Incompatible) {
+    fail();
+    return true;
+  }
+  if (up && mode == Mode::Right) {
+    if (peerSessionToken && peerSessionToken != session.peerSessionToken()) {
+      LOG_ERR("ANKI", "Leader restarted; re-enter study to start a fresh receiver session");
+      fail();
+      return true;
+    }
+    peerSessionToken = session.peerSessionToken();
+  }
+  if (up != linkWasUp) {
+    linkWasUp = up;
+    requestUpdate();
+  }
+  if (session.takeEndRequest()) {
+    link.reset();
+    view = View::Done;
+    requestUpdate();
+    return true;
+  }
+  if (mode == Mode::Right) {
+    unitlink::AnkiCommit commit;
+    remoteSavePending = session.peekAnkiCommit(commit);
+    if (remoteSavePending && anki::remoteSaveDue(saveFailed, millis(), lastSaveFailure)) {
+      if (bool(commit.flags & unitlink::ANKI_COMBINED) != combined ||
+          !storage.installRemote(commit.deckHash, combined, commit.state)) {
+        saveFailed = true;
+        lastSaveFailure = millis();
+        LOG_ERR("ANKI", "Remote progress write failed; sender retains evaluation");
+      } else {
+        saveFailed = false;
+        session.confirmAnkiCommit();
+        remoteSavePending = false;
+        lastRemoteActivity = millis();
+      }
+      requestUpdate();
+    }
+    unitlink::AnkiCard card;
+    if (session.takeAnkiCard(card)) {
+      lastRemoteActivity = millis();
+      if (bool(card.flags & unitlink::ANKI_COMBINED) != combined || card.day < 0 || card.day > 73048) {
+        fail();
+        return true;
+      }
+      if (!card.cardId) {
+        view = View::Done;
+      } else {
+        const bool same = current.id == card.cardId && current.deck < storage.deckCount &&
+                          storage.decks[current.deck].fingerprint == card.deckHash;
+        if (!same && (!storage.findCard(card.deckHash, card.cardId, current) || !storage.readCard(current) ||
+                      !glyphsAvailable())) {
+          fail();
+          return true;
+        }
+        if ((!combined && current.deck != selectedDeck) || storage.decks[current.deck].language != language) {
+          fail();
+          return true;
+        }
+        today = card.day;
+        if (!storage.confirmDate(today)) {
+          fail();
+          return true;
+        }
+        control.reset();
+        control.face = card.face == unitlink::AnkiFace::Answer ? anki::Face::Answer : anki::Face::Question;
+        if (card.flags & unitlink::ANKI_AGAIN_SELECTED) control.selected = anki::Rating::Again;
+        if (card.flags & unitlink::ANKI_GOOD_SELECTED) control.selected = anki::Rating::Good;
+        if (!same && !layout()) {
+          fail();
+          return true;
+        }
+        view = View::Study;
+      }
+      requestUpdate();
+    }
+  } else if (awaitingPeerSave && !session.ankiCommitsPending()) {
+    awaitingPeerSave = false;
+    lastRemoteActivity = millis();
+    if (!advance()) fail();
+    publishCard();
+    requestUpdate();
+    return true;
+  } else if (up && view == View::Study && !awaitingPeerSave) {
+    unitlink::AnkiAction action;
+    if (session.takeAnkiKey(action)) {
+      lastRemoteActivity = millis();
+      switch (action) {
+        case unitlink::AnkiAction::Reveal:
+          if (control.face == anki::Face::Question) studyAction(Button::Confirm);
+          break;
+        case unitlink::AnkiAction::Again:
+          studyAction(Button::Up);
+          break;
+        case unitlink::AnkiAction::Good:
+          studyAction(Button::Down);
+          break;
+        case unitlink::AnkiAction::NextPage:
+          break;  // pages belong to each display's geometry
+        case unitlink::AnkiAction::Back:
+          control.reset();
+          publishCard();
+          requestUpdate();
+          break;
+      }
+      return true;
+    }
+  }
+#endif
+  return false;
+}
+
 void AnkiStudyActivity::loop() {
+  if (pollLink()) return;
   // Rearm only after a quiet all-released interval. Cross-key chords and the
   // gesture that entered this Activity cannot select or confirm an answer.
   if (!armed) {
@@ -287,12 +493,45 @@ void AnkiStudyActivity::loop() {
   releasedAt = millis();
   if (pressed != 1) return;
   RenderLock lock;
+  if (awaitingPeerSave) {
+#ifdef UNITLINK_ESPNOW
+    if (action == Button::Back && link) {
+      link->session.sendEnd();
+      finish();
+    }
+#endif
+    return;
+  }
+#ifdef UNITLINK_ESPNOW
+  if (link && mode == Mode::Right) {
+    if (action == Button::Back && (saveFailed || view != View::Study || control.face == anki::Face::Question)) {
+      link->session.sendEnd();
+      finish();
+    } else if (view == View::Study && linkWasUp) {
+      if (action == Button::Confirm && control.face == anki::Face::Answer) {
+        page = (page + 1) % pageCount;
+        requestUpdate();
+      } else {
+        const auto remote = action == Button::Back                             ? unitlink::AnkiAction::Back
+                            : control.face == anki::Face::Question             ? unitlink::AnkiAction::Reveal
+                            : (action == Button::Up || action == Button::Left) ? unitlink::AnkiAction::Again
+                                                                               : unitlink::AnkiAction::Good;
+        link->session.sendAnkiKey(remote, millis());
+      }
+    }
+    return;
+  }
+#endif
   if (action == Button::Back) {
     if (view == View::Study && control.face == anki::Face::Answer) {
       control.reset();
       if (!layout()) fail();
+      publishCard();
       requestUpdate();
     } else {
+#ifdef UNITLINK_ESPNOW
+      if (link) link->session.sendEnd();
+#endif
       finish();
     }
     return;
@@ -328,49 +567,71 @@ void AnkiStudyActivity::loop() {
           if (!storage.beginDay(selectedDeck, combined, language, today) ||
               !storage.refill(selectedDeck, combined, language, today) || !advance())
             fail();
+          publishCard();
         }
       }
       requestUpdate();
       return;
     case View::Study:
-      if (control.face == anki::Face::Question) {
-        control.reveal();
-        if (!layout()) fail();
-      } else if (action == Button::Confirm) {
-        page = (page + 1) % pageCount;
-      } else {
-        const auto rating = action == Button::Up || action == Button::Left ? anki::Rating::Again : anki::Rating::Good;
-        if (control.choose(rating)) {
-          // Commit failure keeps the selected answer and card available for retry.
-          anki::ReviewState next;
-          if (!anki::schedule(state, today, rating, next) ||
-              !storage.commit(storage.decks[current.deck].id, combined, state, next)) {
-            LOG_ERR("ANKI", "Progress commit failed; same answer retained");
-            saveFailed = true;
-            requestUpdate();
-            return;
-          }
-          if (!storage.answered(current, rating, millis())) {
-            fail();
-            requestUpdate();
-            return;
-          }
-          // First evaluation of a new card: count it against today's limit. The answer itself is already saved,
-          // so a failed counter write only lets this day go past the limit; it does not block study.
-          if (state.reviews == 0 && !storage.countNewCard(today))
-            LOG_ERR("ANKI", "Daily new-card counter not saved (%u today)",
-                    static_cast<unsigned>(storage.newCardsToday()));
-          // Keep the current glass while preparing; publish only the next card.
-          if (!advance()) fail();
-        }
-      }
-      requestUpdate();
+      studyAction(action);
       return;
     case View::Done:
     case View::Error:
     case View::Loading:
+    case View::Waiting:
       return;
   }
+}
+
+void AnkiStudyActivity::studyAction(Button action) {
+  if (mode != Mode::Single && !linkWasUp) return;
+  if (control.face == anki::Face::Question) {
+    control.reveal();
+    if (!layout()) fail();
+  } else if (action == Button::Confirm) {
+    page = (page + 1) % pageCount;
+  } else {
+    const auto rating = action == Button::Up || action == Button::Left ? anki::Rating::Again : anki::Rating::Good;
+    if (control.choose(rating)) {
+      // Commit failure keeps the selected answer and card available for retry.
+      anki::ReviewState next;
+      if (!anki::schedule(state, today, rating, next) ||
+          !storage.commit(storage.decks[current.deck].id, combined, state, next)) {
+        LOG_ERR("ANKI", "Progress commit failed; same answer retained");
+        saveFailed = true;
+        requestUpdate();
+        return;
+      }
+      if (!storage.answered(current, rating, millis())) {
+        fail();
+        requestUpdate();
+        return;
+      }
+      // First evaluation of a new card: count it against today's limit. The answer itself is already saved,
+      // so a failed counter write only lets this day go past the limit; it does not block study.
+      if (state.reviews == 0 && !storage.countNewCard(today))
+        LOG_ERR("ANKI", "Daily new-card counter not saved (%u today)", static_cast<unsigned>(storage.newCardsToday()));
+#ifdef UNITLINK_ESPNOW
+      if (link) {
+        unitlink::AnkiCommit commit;
+        commit.deckHash = storage.decks[current.deck].fingerprint;
+        commit.flags = combined ? unitlink::ANKI_COMBINED : 0;
+        anki::encodeState(next, commit.state);
+        if (!link->session.sendAnkiCommit(commit, millis())) {
+          fail();
+          return;
+        }
+        awaitingPeerSave = true;
+        requestUpdate();
+        return;
+      }
+#endif
+      // Keep the current glass while preparing; publish only the next card.
+      if (!advance()) fail();
+    }
+  }
+  publishCard();
+  requestUpdate();
 }
 
 const char* AnkiStudyActivity::ratingLabel(anki::Rating rating) const {
@@ -416,6 +677,8 @@ void AnkiStudyActivity::drawControls() {
     case View::Loading:
       back = "";
       break;
+    case View::Waiting:
+      break;
   }
   const auto labels = mappedInput.mapLabels(back, ok, left, right);
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
@@ -429,6 +692,12 @@ void AnkiStudyActivity::render(RenderLock&&) {
                             ? (control.face == anki::Face::Question ? tr(STR_ANKI_QUESTION) : tr(STR_ANKI_ANSWER))
                             : nullptr;
   GUI.drawHeader(renderer, UITheme::getInstance().getHeaderRect(renderer, true, true), tr(STR_ANKI), caption);
+  if (mode != Mode::Single && view != View::Date && view != View::Error && !linkWasUp) {
+    renderer.drawText(UI_FONT_ID, body.x, body.y, tr(STR_ANKI_LINK_WAIT));
+    drawControls();
+    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+    return;
+  }
   switch (view) {
     case View::Date: {
       const int dateFont = FONT_ID - 3;
@@ -452,7 +721,11 @@ void AnkiStudyActivity::render(RenderLock&&) {
       break;
     }
     case View::Study: {
-      const bool question = control.face == anki::Face::Question;
+      if (mode == Mode::Right && control.face == anki::Face::Question) {
+        renderer.drawText(UI_FONT_ID, body.x, body.y, tr(STR_ANKI_LINK_HIDDEN));
+        break;
+      }
+      const bool question = control.face == anki::Face::Question || mode == Mode::Left;
       const int wordTop = body.y + regions.wordTop;
       auto scope = renderer.getFontCacheManager()->createPrewarmScope();
       for (int pass = 0; pass < 2; ++pass) {
@@ -478,8 +751,10 @@ void AnkiStudyActivity::render(RenderLock&&) {
             hint = tr(STR_ANKI_AGAIN_STATUS);
           else if (control.selected == anki::Rating::Good)
             hint = tr(STR_ANKI_GOOD_STATUS);
-          if (saveFailed) hint = tr(STR_ANKI_SAVE_STATUS);
+          if (saveFailed) hint = mode == Mode::Right ? tr(STR_ANKI_LINK_RETRY) : tr(STR_ANKI_SAVE_STATUS);
         }
+        if (mode == Mode::Left && control.face == anki::Face::Answer) hint = tr(STR_ANKI_RATE_SHORT);
+        if (awaitingPeerSave) hint = tr(STR_ANKI_LINK_SAVING);
         renderer.drawText(UI_FONT_ID, body.x, statusY, hint);
         if (!question && pageCount > 1) {
           char status[24];
@@ -497,6 +772,9 @@ void AnkiStudyActivity::render(RenderLock&&) {
       break;
     case View::Loading:
       renderer.drawText(UI_FONT_ID, body.x, body.y, tr(STR_ANKI_LOADING));
+      break;
+    case View::Waiting:
+      renderer.drawText(UI_FONT_ID, body.x, body.y, tr(STR_ANKI_LINK_WAIT));
       break;
   }
   drawControls();

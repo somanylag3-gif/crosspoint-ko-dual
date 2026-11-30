@@ -98,6 +98,11 @@ bool AnkiStorage::inspectDeck(Deck& deck) {
   else
     return false;
   std::snprintf(deck.id, sizeof(deck.id), "%s", id);
+  const char* contentHash = doc["content_sha256"] | "";
+  const char* indexHash = doc["index_sha256"] | "";
+  deck.fingerprint = crc32(reinterpret_cast<const uint8_t*>(id), std::strlen(id)) ^
+                     crc32(reinterpret_cast<const uint8_t*>(contentHash), std::strlen(contentHash)) ^
+                     crc32(reinterpret_cast<const uint8_t*>(indexHash), std::strlen(indexHash));
   std::snprintf(deck.title, sizeof(deck.title), "%s", title);
   deck.count = count;
   std::snprintf(path, sizeof(path), "/Anki/decks/%s/cards.idx", deck.folder);
@@ -221,7 +226,7 @@ void AnkiStorage::progressPath(char* out, size_t size, const char* deckId, bool 
   std::snprintf(out, size, "/Anki/progress/%s/%s/%llu.bin", combined ? "combined" : "individual", deckId,
                 static_cast<unsigned long long>(id));
 }
-LoadResult AnkiStorage::loadPath(const char* path, uint64_t id, ReviewState& state) {
+LoadResult AnkiStorage::loadPath(const char* path, uint64_t id, ReviewState& state, int* bestSlot) {
   state = {};
   state.cardId = id;
   if (!Storage.exists(path)) return LoadResult::Missing;
@@ -234,7 +239,10 @@ LoadResult AnkiStorage::loadPath(const char* path, uint64_t id, ReviewState& sta
     ReviewState candidate;
     if (file.seek(slot * STATE_BYTES) && file.read(bytes, STATE_BYTES) == STATE_BYTES &&
         decodeState(bytes, id, candidate)) {
-      if (!valid || candidate.sequence > best.sequence) best = candidate;
+      if (!valid || candidate.sequence > best.sequence) {
+        best = candidate;
+        if (bestSlot) *bestSlot = slot;
+      }
       valid = true;
     }
   }
@@ -245,10 +253,12 @@ LoadResult AnkiStorage::loadPath(const char* path, uint64_t id, ReviewState& sta
   state = best;
   return LoadResult::Valid;
 }
-bool AnkiStorage::commitPath(const char* path, const ReviewState& before, const ReviewState& after) {
+bool AnkiStorage::commitPath(const char* path, const ReviewState& before, const ReviewState& after, bool remote) {
   ReviewState current;
-  const auto loaded = loadPath(path, before.cardId, current);
-  if (loaded == LoadResult::Error || after.sequence != before.sequence + 1 || after.cardId != before.cardId)
+  int previousSlot = 1;
+  const auto loaded = loadPath(path, before.cardId, current, &previousSlot);
+  if (loaded == LoadResult::Error || (!remote && after.sequence != before.sequence + 1) ||
+      (remote && after.sequence < before.sequence) || after.cardId != before.cardId)
     return false;
   if (!scratch) return false;
   uint8_t* expected = scratch.get();
@@ -266,7 +276,7 @@ bool AnkiStorage::commitPath(const char* path, const ReviewState& before, const 
   const char* target = loaded == LoadResult::Missing ? staging : path;
   auto file = Storage.open(target, O_RDWR | O_CREAT);
   if (!file) return false;
-  const size_t slot = (after.sequence - 1) % 2;
+  const size_t slot = 1 - previousSlot;
   if (!file.seek(slot * STATE_BYTES) || file.write(expected, STATE_BYTES) != STATE_BYTES) return false;
   file.flush();
   if (!file.close()) return false;
@@ -290,6 +300,63 @@ bool AnkiStorage::commit(const char* deckId, bool combined, const ReviewState& b
   if (!Storage.ensureDirectoryExists(path)) return false;
   progressPath(path, sizeof(path), deckId, combined, after.cardId);
   return commitPath(path, before, after);
+}
+
+uint32_t AnkiStorage::profileHash(int selectedDeck, bool combined, Language language) const {
+  uint32_t hash = combined ? 0x434f4d42u : 0x53494e47u;
+  for (size_t i = 0; i < deckCount; ++i) {
+    if (decks[i].language != language || (!combined && static_cast<int>(i) != selectedDeck)) continue;
+    hash = (hash << 5 | hash >> 27) ^ decks[i].fingerprint;
+  }
+  return hash ^ static_cast<uint32_t>(language);
+}
+
+bool AnkiStorage::findCard(uint32_t fingerprint, uint64_t id, CardRef& ref) {
+  int deck = -1;
+  for (size_t i = 0; i < deckCount; ++i) {
+    if (decks[i].fingerprint != fingerprint) continue;
+    if (deck >= 0) return false;
+    deck = static_cast<int>(i);
+  }
+  if (deck < 0 || !id) return false;
+  char path[128];
+  std::snprintf(path, sizeof(path), "/Anki/decks/%s/cards.idx", decks[deck].folder);
+  auto file = Storage.open(path);
+  if (!file) return false;
+  uint32_t low = 0, high = decks[deck].count;
+  uint8_t entry[16];
+  while (low < high) {
+    const uint32_t mid = low + (high - low) / 2;
+    if (!file.seek(16 + size_t(mid) * 16) || file.read(entry, 16) != 16) return false;
+    const uint64_t candidate = read64(entry);
+    if (candidate == id) {
+      ref = {id, mid, 0, static_cast<uint16_t>(deck)};
+      return true;
+    }
+    if (candidate < id)
+      low = mid + 1;
+    else
+      high = mid;
+  }
+  return false;
+}
+
+bool AnkiStorage::installRemote(uint32_t fingerprint, bool combined, const uint8_t* bytes) {
+  ReviewState after;
+  CardRef ref;
+  const uint64_t id = read64(bytes + 8);
+  if (!decodeState(bytes, id, after) || !findCard(fingerprint, id, ref)) return false;
+  return commitRemote(decks[ref.deck].id, combined, after);
+}
+
+bool AnkiStorage::commitRemote(const char* deck, bool combined, const ReviewState& after) {
+  ReviewState before;
+  if (load(deck, combined, after.cardId, before) == LoadResult::Error) return false;
+  char path[128];
+  std::snprintf(path, sizeof(path), "/Anki/progress/%s/%s", combined ? "combined" : "individual", deck);
+  if (!Storage.ensureDirectoryExists(path)) return false;
+  progressPath(path, sizeof(path), deck, combined, after.cardId);
+  return commitPath(path, before, after, true);
 }
 LoadResult AnkiStorage::calendar(ReviewState& state) { return loadPath("/Anki/progress/calendar.bin", 0, state); }
 bool AnkiStorage::confirmDate(int32_t day) {

@@ -12,7 +12,7 @@ namespace unitlink {
 constexpr uint8_t SOF = 0xA5;
 constexpr size_t MAX_PAYLOAD = 200;  // room for a book path
 constexpr size_t FRAME_OVERHEAD = 5;
-constexpr uint8_t PROTOCOL_VERSION = 7;  // 7: CrossPoint KO Dual Anki messages (18..23)
+constexpr uint8_t PROTOCOL_VERSION = 8;  // Anki input context and selected-rating feedback
 
 enum class Type : uint8_t {
   Hello = 1,  // pairing and heartbeat: role, version, book id, layout hash, whether the sender considers itself linked
@@ -42,7 +42,7 @@ enum class Type : uint8_t {
   AnkiCommitAck = 23,  // echoes the seq of an AnkiCommit
 };
 
-constexpr size_t HELLO_LEN = 16;
+constexpr size_t HELLO_LEN = 20;
 constexpr size_t PAGE_STATE_LEN = 6;
 constexpr size_t LAYOUT_BLOB_LEN = 46;  // 14 one-byte text settings and a 32-byte SD font name
 constexpr size_t LAYOUT_LEN = 2 + LAYOUT_BLOB_LEN;
@@ -57,7 +57,7 @@ constexpr size_t FILE_HEADER_LEN = 8;  // total size of the file, offset of this
 constexpr size_t FILE_CHUNK_DATA = MAX_PAYLOAD - FILE_HEADER_LEN;
 constexpr uint8_t FILE_WINDOW = 24;                     // chunks asked for at once; the receive side holds this many
 constexpr size_t ANKI_CARD_LEN = 20;                    // seq, deck hash, card id, day, face, flags
-constexpr size_t ANKI_KEY_LEN = 3;                      // seq, action
+constexpr size_t ANKI_KEY_LEN = 5;                      // seq, action, displayed card sequence
 constexpr size_t ANKI_STATE_LEN = 64;                   // one anki progress slot (X4PRG2), carried opaque
 constexpr size_t ANKI_COMMIT_LEN = 7 + ANKI_STATE_LEN;  // seq, deck hash, flags, state
 
@@ -285,6 +285,7 @@ struct Hello {
   uint32_t layoutHash = 0;  // hash of everything that changes pagination (fonts, size, margins, orientation, firmware)
   bool linked = false;      // the sender has heard a compatible Hello and considers the link up
   DisplayState display;
+  uint32_t sessionToken = 0;
 };
 
 inline size_t encodeHello(const Hello& h, uint8_t* out) {
@@ -299,6 +300,7 @@ inline size_t encodeHello(const Hello& h, uint8_t* out) {
   p[13] = h.display.brightness;
   p[14] = h.display.warmth;
   p[15] = h.display.locked ? 1 : 0;
+  put32(p + 16, h.sessionToken);
   return encode(Type::Hello, p, sizeof(p), out);
 }
 
@@ -317,6 +319,7 @@ inline bool decodeHello(const Frame& f, Hello& h) {
   h.display.brightness = f.payload[13];
   h.display.warmth = f.payload[14];
   h.display.locked = f.payload[15] != 0;
+  h.sessionToken = get32(f.payload + 16);
   return true;
 }
 
@@ -520,10 +523,10 @@ inline uint8_t incompatibleReasons(const Hello& a, const Hello& b) {
 // deck: Hello's bookId carries the deck hash while studying, so a different deck shows as INCOMPATIBLE_BOOK.
 
 enum class AnkiFace : uint8_t { Question = 0, Answer = 1 };
-enum AnkiCardFlags : uint8_t { ANKI_COMBINED = 1 };  // the Combined-study profile rather than a single deck
+enum AnkiCardFlags : uint8_t { ANKI_COMBINED = 1, ANKI_AGAIN_SELECTED = 2, ANKI_GOOD_SELECTED = 4 };
 
 struct AnkiCard {
-  uint32_t deckHash = 0;  // of the deck id
+  uint32_t deckHash = 0;  // verified deck content/index/id fingerprint
   uint64_t cardId = 0;
   int32_t day = 0;  // the study date (days), so both units schedule against the same day
   AnkiFace face = AnkiFace::Question;
@@ -553,7 +556,8 @@ inline size_t encodeAnkiCard(uint16_t seq, const AnkiCard& c, uint8_t* out) {
 }
 
 inline bool decodeAnkiCard(const Frame& f, uint16_t& seq, AnkiCard& c) {
-  if (f.type != Type::AnkiCard || f.len != ANKI_CARD_LEN || f.payload[18] > 1 || (f.payload[19] & ~ANKI_COMBINED))
+  if (f.type != Type::AnkiCard || f.len != ANKI_CARD_LEN || f.payload[18] > 1 || (f.payload[19] & ~7) ||
+      (f.payload[19] & 6) == 6)
     return false;
   seq = get16(f.payload);
   c.deckHash = get32(f.payload + 2);
@@ -568,17 +572,19 @@ inline bool decodeAnkiCard(const Frame& f, uint16_t& seq, AnkiCard& c) {
 // same as the left one.
 enum class AnkiAction : uint8_t { Reveal = 1, Again = 2, Good = 3, NextPage = 4, Back = 5 };
 
-inline size_t encodeAnkiKey(uint16_t seq, AnkiAction action, uint8_t* out) {
+inline size_t encodeAnkiKey(uint16_t seq, AnkiAction action, uint8_t* out, uint16_t cardSeq = 0) {
   uint8_t p[ANKI_KEY_LEN];
   put16(p, seq);
   p[2] = static_cast<uint8_t>(action);
+  put16(p + 3, cardSeq);
   return encode(Type::AnkiKey, p, sizeof(p), out);
 }
 
-inline bool decodeAnkiKey(const Frame& f, uint16_t& seq, AnkiAction& action) {
+inline bool decodeAnkiKey(const Frame& f, uint16_t& seq, AnkiAction& action, uint16_t* cardSeq = nullptr) {
   if (f.type != Type::AnkiKey || f.len != ANKI_KEY_LEN || f.payload[2] < 1 || f.payload[2] > 5) return false;
   seq = get16(f.payload);
   action = static_cast<AnkiAction>(f.payload[2]);
+  if (cardSeq) *cardSeq = get16(f.payload + 3);
   return true;
 }
 

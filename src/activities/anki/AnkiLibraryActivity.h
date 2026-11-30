@@ -2,6 +2,7 @@
 
 #include <array>
 
+#include "AnkiStudyActivity.h"
 #include "activities/UiListActivity.h"
 #include "anki/AnkiStorage.h"
 
@@ -21,7 +22,8 @@ class AnkiLibraryActivity final : public UiListActivity {
 
  private:
   anki::AnkiStorage storage;
-  static constexpr size_t MAX_ROWS = anki::MAX_DECKS + anki::LANGUAGE_COUNT;
+  static constexpr size_t MAX_ROWS = anki::MAX_DECKS + anki::LANGUAGE_COUNT + 1;
+  AnkiStudyActivity::Mode mode = AnkiStudyActivity::Mode::Single;
   std::array<freeink::ui::ListItem, MAX_ROWS> rows{};
   std::array<std::array<char, 16>, MAX_ROWS> counts{};
   // One combined row per language that has decks, after the deck rows.

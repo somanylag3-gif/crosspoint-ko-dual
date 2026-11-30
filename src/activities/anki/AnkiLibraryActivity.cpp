@@ -43,11 +43,32 @@ void AnkiLibraryActivity::onEnter() {
     rows[row].value = counts[row].data();
     rows[row].actionValue = row;
   }
+#ifdef UNITLINK_ESPNOW
+  const size_t modeRow = storage.deckCount + combinedCount;
+  rows[modeRow].label = tr(STR_ANKI_LINK_MODE);
+  switch (mode) {
+    case AnkiStudyActivity::Mode::Single:
+      rows[modeRow].value = tr(STR_ANKI_LINK_SINGLE);
+      break;
+    case AnkiStudyActivity::Mode::Left:
+      rows[modeRow].value = tr(STR_ANKI_LINK_LEFT);
+      break;
+    case AnkiStudyActivity::Mode::Right:
+      rows[modeRow].value = tr(STR_ANKI_LINK_RIGHT);
+      break;
+  }
+  rows[modeRow].actionValue = modeRow;
+#endif
   UiListActivity::onEnter();
 }
 
 int AnkiLibraryActivity::listCount() const {
-  return ready && storage.deckCount ? storage.deckCount + combinedCount : 0;
+  if (!ready || !storage.deckCount) return 0;
+  return storage.deckCount + combinedCount
+#ifdef UNITLINK_ESPNOW
+         + 1
+#endif
+      ;
 }
 const char* AnkiLibraryActivity::headerTitle() const { return tr(STR_ANKI); }
 
@@ -92,10 +113,32 @@ void AnkiLibraryActivity::drawFooter() {
 
 void AnkiLibraryActivity::activateIndex(int index) {
   if (index < 0 || index >= listCount()) return;
+#ifdef UNITLINK_ESPNOW
+  if (index == static_cast<int>(storage.deckCount + combinedCount)) {
+    RenderLock lock;
+    switch (mode) {
+      case AnkiStudyActivity::Mode::Single:
+        mode = AnkiStudyActivity::Mode::Left;
+        rows[index].value = tr(STR_ANKI_LINK_LEFT);
+        break;
+      case AnkiStudyActivity::Mode::Left:
+        mode = AnkiStudyActivity::Mode::Right;
+        rows[index].value = tr(STR_ANKI_LINK_RIGHT);
+        break;
+      case AnkiStudyActivity::Mode::Right:
+        mode = AnkiStudyActivity::Mode::Single;
+        rows[index].value = tr(STR_ANKI_LINK_SINGLE);
+        break;
+    }
+    requestUpdate();
+    return;
+  }
+#endif
   app.clearTapFlash();
   const bool combined = index >= static_cast<int>(storage.deckCount);
   const auto language = combined ? combinedLanguages[index - storage.deckCount] : storage.decks[index].language;
-  if (auto activity = makeUniqueNoThrow<AnkiStudyActivity>(renderer, mappedInput, storage, index, combined, language)) {
+  if (auto activity =
+          makeUniqueNoThrow<AnkiStudyActivity>(renderer, mappedInput, storage, index, combined, language, mode)) {
     startActivityForResult(std::move(activity), [this](const ActivityResult&) {
       RenderLock lock;
       onEnter();

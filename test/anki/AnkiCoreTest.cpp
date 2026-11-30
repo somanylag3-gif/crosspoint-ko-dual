@@ -1,6 +1,7 @@
 #include "../../src/activities/home/HomeMenu.h"
 #include "../../src/anki/AnkiCore.h"
 #include "../../src/anki/ProgressFilter.h"
+#include "../../src/anki/RemoteSaveRetry.h"
 #include "../../src/anki/StudyRegions.h"
 
 #ifdef NDEBUG
@@ -15,6 +16,17 @@
 
 int main(int argc, char** argv) {
   using namespace anki;
+  // A first or consecutive successful save never waits, including shortly after boot.
+  assert(remoteSaveDue(false, 10, 0));
+  assert(!remoteSaveDue(true, 10, 10));
+  assert(!remoteSaveDue(true, 1009, 10));
+  assert(remoteSaveDue(true, 1010, 10));
+  // Success clears the failure flag; the next evaluation is immediately eligible.
+  assert(remoteSaveDue(false, 1011, 10));
+  assert(remoteSaveDue(false, 1012, 10));
+  const uint32_t failedNearWrap = UINT32_MAX - 500;
+  assert(!remoteSaveDue(true, failedNearWrap + 999, failedNearWrap));
+  assert(remoteSaveDue(true, failedNearWrap + 1000, failedNearWrap));
   if (argc > 1 && !std::strcmp(argv[1], "vectors")) {
     ReviewState state;
     state.cardId = 1234;

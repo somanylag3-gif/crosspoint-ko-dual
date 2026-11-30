@@ -21,6 +21,7 @@ struct Deck {
   char id[65]{};
   char title[193]{};
   uint32_t count = 0;
+  uint32_t fingerprint = 0;
   Language language = Language::Japanese;
 };
 struct CardRef {
@@ -58,6 +59,9 @@ class AnkiStorage {
   static constexpr uint32_t AGAIN_DELAY_MS = 60u * 1000u;
   LoadResult load(const char* deckId, bool combined, uint64_t id, ReviewState& state);
   bool commit(const char* deckId, bool combined, const ReviewState& before, const ReviewState& after);
+  uint32_t profileHash(int selectedDeck, bool combined, Language language) const;
+  bool findCard(uint32_t fingerprint, uint64_t id, CardRef& ref);
+  bool installRemote(uint32_t fingerprint, bool combined, const uint8_t* bytes);
   LoadResult calendar(ReviewState& state);
   bool confirmDate(int32_t day);
 
@@ -96,8 +100,9 @@ class AnkiStorage {
   bool inspectDeck(Deck& deck);
   bool hashMatches(const char* path, const char* expected);
   static void progressPath(char* out, size_t size, const char* deckId, bool combined, uint64_t id);
-  static LoadResult loadPath(const char* path, uint64_t id, ReviewState& state);
-  bool commitPath(const char* path, const ReviewState& before, const ReviewState& after);
+  static LoadResult loadPath(const char* path, uint64_t id, ReviewState& state, int* bestSlot = nullptr);
+  bool commitPath(const char* path, const ReviewState& before, const ReviewState& after, bool remote = false);
+  bool commitRemote(const char* deckId, bool combined, const ReviewState& after);
   uint64_t shuffleKey(const CardRef& ref) const;
   bool earlier(const CardRef& a, const CardRef& b) const;
 };

@@ -6,7 +6,7 @@ firmware dependencies; the transport (`unitlink::Port`) is supplied by the calle
 
 ## Origin
 
-Copied unchanged (apart from clang-format include ordering in one test) from
+Originally copied from
 [crosspoint-diptyx](https://github.com/casualducko/crosspoint-diptyx), branch `xteink-link`,
 commit `a00b559b` (2026-11-05):
 
@@ -18,8 +18,13 @@ organization — the same license and copyright as this repository's `LICENSE`.
 
 ## Status
 
-- Host tests pass on Windows (zig 0.14.1 clang, GoogleTest 1.17.0): 66/66.
-- Not yet wired into the firmware. The Diptyx transport (`lib/hal/HalLink`) uses the X4 Pro pogo
-  pads or Arduino `WiFi.mode()`; CrossPoint KO Dual will instead bring up ESP-NOW through plain
-  ESP-IDF calls without `esp_netif`/the default event loop, which measured 33.6 KB instead of
-  53.9 KB on the X4 (see `docs/ko-dual/heap-x4-2026-11-30.md`).
+- Protocol 8 adds displayed-card context to Anki presses and selected-rating feedback.
+  Both devices must run this version; versions 6 and 7 are incompatible.
+- `x4-link` and `x4pro-link` use `HalEspNowLink` over ESP-NOW. Anki study owns the
+  session/radio while in dual mode. Serial `CMD:LINK_*` remains available outside study.
+- Dual Anki sets `Config::ankiStorageAck`: the receiver uses `peekAnkiCommit()` and
+  calls `confirmAnkiCommit()` only after validated SD storage. RAM receipt is not durable.
+  Other callers retain the default receipt-ACK behavior.
+- Host tests cover loss, corruption, stale frames, sequence wrap, input context and delayed
+  storage confirmation. `test/anki/run_host_tests.py` also runs two-SD-root integration tests.
+- Actual two-device radio/UI operation and peak memory during study require hardware tests.

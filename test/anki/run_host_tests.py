@@ -57,3 +57,11 @@ if args.arduino_json and args.deck_fixtures:
     from tools.x4anki.converter import convert_tsv
     convert_tsv(words, 'en', 'english-test', 'English test', english)
     run([storage, sd, pathlib.Path(args.deck_fixtures).resolve(), english], 'storage-test.log')
+    dual = out / 'anki-dual.exe'
+    run(prefix + ['-std=c++20', '-O2', '-UNDEBUG', '-I' + str(repo / 'test/anki/stubs'),
+                  '-I' + str(repo / 'lib/Memory'), '-I' + str(repo / 'lib/UnitLink'),
+                  '-I' + str(pathlib.Path(args.arduino_json).resolve()),
+                  repo / 'src/anki/AnkiCore.cpp', repo / 'src/anki/AnkiStorage.cpp',
+                  repo / 'lib/UnitLink/UnitLinkSession.cpp', repo / 'test/anki/AnkiDualTest.cpp',
+                  '-lbcrypt', '-o', dual], 'dual-build.log')
+    run([dual, out / ('dual-sd-' + uuid.uuid4().hex), pathlib.Path(args.deck_fixtures).resolve()], 'dual-test.log')

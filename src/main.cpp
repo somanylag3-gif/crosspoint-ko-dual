@@ -16,6 +16,7 @@
 #include <HalTiltSensor.h>
 #include <I18n.h>
 #include <Logging.h>
+#include <Memory.h>
 #include <SPI.h>
 #include <SdFontFamily.h>
 #include <TrustedTime.h>
@@ -1046,7 +1047,7 @@ void loop() {
   // CrossPoint KO Dual link test (env:x4-link / env:x4pro-link): a UnitLink session over ESP-NOW, started and
   // stopped by CMD:LINK_LEFT / CMD:LINK_RIGHT / CMD:LINK_STOP below. Once linked, the sender is locked as the peer.
   static HalEspNowLink linkPort;
-  static unitlink::Session linkSession(linkPort);
+  static std::unique_ptr<unitlink::Session> linkSession;
   static unitlink::Status linkLastStatus = unitlink::Status::Idle;
   const auto linkLog = [](const char* when) {
     const auto heap = HalMemory::getInternalHeap();
@@ -1055,14 +1056,15 @@ void loop() {
     LOG_INF("LINK",
             "%s: status=%d sent=%u recv=%u dropped=%u send_fail=%u rssi=%d last_sender=%02X:%02X:%02X:%02X:%02X:%02X"
             " locked=%d free=%zu min_free=%zu max_block=%zu",
-            when, static_cast<int>(linkSession.status()), static_cast<unsigned>(linkPort.bytesSent()),
-            static_cast<unsigned>(linkPort.bytesReceived()), static_cast<unsigned>(linkPort.packetsDropped()),
-            static_cast<unsigned>(linkPort.sendFailures()), linkPort.lastRssi(), mac[0], mac[1], mac[2], mac[3], mac[4],
-            mac[5], linkPort.peerLocked() ? 1 : 0, heap.freeBytes, heap.minFreeBytes, heap.largestBlockBytes);
+            when, static_cast<int>(linkSession ? linkSession->status() : unitlink::Status::Idle),
+            static_cast<unsigned>(linkPort.bytesSent()), static_cast<unsigned>(linkPort.bytesReceived()),
+            static_cast<unsigned>(linkPort.packetsDropped()), static_cast<unsigned>(linkPort.sendFailures()),
+            linkPort.lastRssi(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], linkPort.peerLocked() ? 1 : 0,
+            heap.freeBytes, heap.minFreeBytes, heap.largestBlockBytes);
   };
-  if (linkPort.active()) {
-    linkSession.update(millis());
-    const unitlink::Status now = linkSession.status();
+  if (linkSession && linkPort.active()) {
+    linkSession->update(millis());
+    const unitlink::Status now = linkSession->status();
     if (now != linkLastStatus) {
       if (now == unitlink::Status::Linked && !linkPort.peerLocked()) {
         uint8_t peer[6];
@@ -1081,6 +1083,12 @@ void loop() {
     if (line.startsWith("CMD:")) {
       String cmd = line.substring(4);
       cmd.trim();
+#ifdef UNITLINK_ESPNOW
+      if (linkPort.active() && !linkSession && cmd != "SCREENSHOT") {
+        LOG_ERR("LINK", "Radio is owned by Anki study; leave study before serial diagnostics");
+        return;
+      }
+#endif
       if (cmd == "SCREENSHOT") {
         const uint32_t bufferSize = display.getBufferSize();
         logSerial.printf("SCREENSHOT_START:%d\n", bufferSize);
@@ -1182,10 +1190,11 @@ void loop() {
           linkLog("already running");
         } else {
           linkLog("link start before");
-          if (linkPort.begin()) {
+          linkSession = makeUniqueNoThrow<unitlink::Session>(linkPort);
+          if (linkSession && linkPort.begin()) {
             unitlink::Config config;
             config.role = cmd == "LINK_LEFT" ? unitlink::Role::Left : unitlink::Role::Right;
-            linkSession.start(config, millis());
+            linkSession->start(config, millis());
             uint8_t mac[6] = {};
             linkPort.localMac(mac);
             LOG_INF("LINK", "started as %s, this unit %02X:%02X:%02X:%02X:%02X:%02X",
@@ -1193,6 +1202,7 @@ void loop() {
                     mac[5]);
           } else {
             LOG_ERR("LINK", "transport did not start: %s", linkPort.lastError());
+            linkSession.reset();
           }
           linkLog("link start after");
         }
@@ -1200,7 +1210,8 @@ void loop() {
         linkLog("status");
       } else if (cmd == "LINK_STOP") {
         linkLog("link stop before");
-        linkSession.stop();
+        if (linkSession) linkSession->stop();
+        linkSession.reset();
         linkPort.end();
         linkPort.unlockPeer();
         linkLastStatus = unitlink::Status::Idle;

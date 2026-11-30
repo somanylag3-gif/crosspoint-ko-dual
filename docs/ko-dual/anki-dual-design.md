@@ -1,6 +1,57 @@
 # Anki 듀얼·기기 간 기록 동기화 설계 (초안, 2026-11-30)
 
-기반: 사용자의 X4 Anki **UI v7** (`docs/anki.md`, `src/anki/*`). 이 문서는 아직 구현하지 않은 설계다.
+기반: 사용자의 X4 Anki **UI v7** (`docs/anki.md`, `src/anki/*`). 듀얼 화면 연결은 아래 구현 상태를 참고한다. 독립 학습 기록 병합과 영속 일지는 아직 설계 단계다.
+
+## Current implementation (protocol 8)
+
+Available only in `x4-link` and `x4pro-link`. In the Anki library, select the study-mode
+row to cycle Single / Dual left / Dual right, then open the same deck or language's
+Combined profile on both devices. The choice is session-local, not a saved setting.
+The left unit confirms the date and owns scheduling, evaluation and card selection.
+It keeps the question visible; the right unit hides the answer until Reveal and then
+renders its local deck copy. Answer pages are local to each screen's geometry.
+Both units can reveal and select/confirm Again or Good. Presses include the displayed
+card sequence, so an old screen cannot rate the next card. Selected-rating flags return
+to the right display. Both devices must use protocol 8.
+
+Pairing includes a fingerprint of verified deck content/index and ID, in sorted profile
+order. Different decks, profiles or roles fail pairing. This is a compact 32-bit identity,
+not cryptographic authentication. The receiver looks up card IDs in the sorted index.
+
+After evaluation the left saves its normal X4PRG2 state and sends that encoded state.
+It waits before advancing. The right validates, writes and reads back the state before
+confirming delivery. SD failure retains the pending evaluation on the left for retry.
+Each new evaluation is saved immediately; only a failed write waits one second before retry.
+Duplicate state installation is idempotent; newer/conflicting local progress is rejected
+rather than overwritten. A follower can accept a sequence gap while preserving its last
+valid physical slot, without changing the 64-byte/two-slot format.
+
+The radio and checked session allocation belong to the study activity and are released
+on exit or fatal error. Serial radio diagnostics refuse to take over an active study.
+Accepted remote study events refresh inactivity; heartbeats alone do not. Pending
+progress writes keep both devices awake until saved or the user leaves study.
+No worker, extra framebuffer, persistent mode or external library is added.
+The activity's Link allocation is 7,080 bytes on the ESP32-C3 compiler (Session itself:
+7,064 bytes; compile-time sizeof, not a runtime heap measurement). It and the 6,144-byte
+receive ring coexist with the radio driver, fonts and storage buffers. Device heap,
+largest-block, stack and power measurements remain pending; host tests cannot establish
+the C3 resource margin.
+
+Limits: the sender's retry queue is RAM-only. A sender power loss or forced Home/exit
+before the peer confirms leaves the local SD record but does not guarantee a peer copy.
+Back can leave while waiting, retaining only the leader's local SD record. If the leader
+restarts, re-enter study on both devices; the right stops on a changed leader session token
+instead of confusing reset packet counters with old confirmations.
+Independent-device reconciliation and durable outbox recovery require the journal phase
+below. Daily new-card counters remain local; the remote card state is replicated, not the
+daily counter file. End-link notification is best effort. This is not AnkiWeb sync.
+
+Hardware checks (before publication): back up progress; use `sample-ja`. Verify reveal
+privacy, two-press evaluations from each device and SD equality; remove/reinsert the
+right SD while saving, restart the right before confirmation, and reconnect after loss.
+Check single/combined profiles, mismatched decks, all four orientations and remapped
+keys. Repeat enter/exit and long cards while measuring internal free bytes (>50 KB C3
+target), largest blocks, render stack and radio cleanup. Verify standalone reading after exit.
 
 ## 목표
 

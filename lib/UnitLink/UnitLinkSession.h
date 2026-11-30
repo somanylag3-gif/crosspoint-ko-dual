@@ -31,7 +31,9 @@ struct Config {
   Role role = Role::Left;
   uint32_t bookId = 0;
   uint32_t layoutHash = 0;
-  DisplayState display;  // this unit's night mode and frontlight
+  DisplayState display;         // this unit's night mode and frontlight
+  bool ankiStorageAck = false;  // right ACKs only after confirmAnkiCommit(), not RAM receipt
+  uint32_t sessionToken = 0;
 };
 
 class Session {
@@ -92,6 +94,7 @@ class Session {
   // Counts the peers' Hello frames that say it has just started or restarted; a change means "send it everything
   // again".
   uint32_t peerFreshCount() const { return peerFresh; }
+  uint32_t peerSessionToken() const { return peerToken; }
 
   // Right unit: ask the left unit to turn the page. One press is in flight at a time and is resent until the left unit
   // confirms it; presses wait their turn (at most KEY_QUEUE of them). False when the link is not up or the queue is
@@ -170,8 +173,14 @@ class Session {
   size_t ankiCommitsPending() const { return ankiCommitOutCount; }
   // Right unit: the next evaluation to store, oldest first; each arrives exactly once.
   bool takeAnkiCommit(AnkiCommit& commit);
+  // Durable mode: peek retains the evaluation; confirm only after validated SD persistence.
+  // takeAnkiCommit() is disabled in this mode. Receipt alone sends no ACK.
+  bool peekAnkiCommit(AnkiCommit& commit) const;
+  bool confirmAnkiCommit();
 
  private:
+  uint32_t peerToken = 0;
+  bool havePeerToken = false;
   void handleFrame(const Frame& f, uint32_t nowMs);
   void sendHello(uint32_t nowMs);
   void sendBytes(const uint8_t* data, size_t len);
@@ -295,6 +304,7 @@ class Session {
   bool haveAnkiCardSeq = false;
   // Anki presses (right -> left), like Key.
   AnkiAction ankiKeyOut[ANKI_KEY_QUEUE] = {};
+  uint16_t ankiKeyCardSeq[ANKI_KEY_QUEUE] = {};
   size_t ankiKeyOutCount = 0;
   uint16_t ankiKeySeq = 0;
   uint32_t lastAnkiKeyTx = 0;
@@ -311,6 +321,7 @@ class Session {
   size_t ankiCommitInCount = 0;
   uint16_t lastAnkiCommitSeq = 0;
   bool haveAnkiCommitSeq = false;
+  bool ankiCommitAwaitingStorage = false;
 };
 
 }  // namespace unitlink

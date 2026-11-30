@@ -137,7 +137,7 @@ TEST(UnitLinkAnkiTest, FramesRoundTripAndRejectBadFields) {
   f.payload[18] = 2;
   EXPECT_FALSE(decodeAnkiCard(f, seq, out));
   f.payload[18] = 0;
-  f.payload[19] = 4;
+  f.payload[19] = 8;
   EXPECT_FALSE(decodeAnkiCard(f, seq, out));
   f.type = Type::AnkiKey;
   f.len = ANKI_KEY_LEN;
@@ -335,4 +335,173 @@ TEST(UnitLinkAnkiTest, CommitQueueRefusesWhenFull) {
   r.left.start(r.cfg(Role::Left), r.now);  // no peer: nothing is confirmed
   for (size_t i = 0; i < Session::ANKI_COMMIT_QUEUE; i++) ASSERT_TRUE(r.left.sendAnkiCommit(commit(i), r.now));
   EXPECT_FALSE(r.left.sendAnkiCommit(commit(99), r.now));
+}
+
+TEST(UnitLinkAnkiTest, DelayedOldPressIsNotDeliveredAgain) {
+  Rig r;
+  r.startBoth();
+  r.run(1000);
+  ASSERT_TRUE(r.right.sendAnkiKey(AnkiAction::Reveal, r.now));
+  const auto delayed = r.r2l.bytes;
+  r.run(300);
+  AnkiAction action;
+  ASSERT_TRUE(r.left.takeAnkiKey(action));
+  ASSERT_EQ(action, AnkiAction::Reveal);
+  ASSERT_TRUE(r.right.sendAnkiKey(AnkiAction::Good, r.now));
+  r.run(300);
+  ASSERT_TRUE(r.left.takeAnkiKey(action));
+  ASSERT_EQ(action, AnkiAction::Good);
+  r.r2l.bytes.insert(r.r2l.bytes.end(), delayed.begin(), delayed.end());
+  r.run(100);
+  EXPECT_FALSE(r.left.takeAnkiKey(action));
+}
+
+TEST(UnitLinkAnkiTest, DelayedOldCommitIsNotDeliveredAgain) {
+  Rig r;
+  r.startBoth();
+  r.run(1000);
+  ASSERT_TRUE(r.left.sendAnkiCommit(commit(1), r.now));
+  const auto delayed = r.l2r.bytes;
+  r.run(300);
+  AnkiCommit received;
+  ASSERT_TRUE(r.right.takeAnkiCommit(received));
+  ASSERT_EQ(number(received), 1u);
+  ASSERT_TRUE(r.left.sendAnkiCommit(commit(2), r.now));
+  r.run(300);
+  ASSERT_TRUE(r.right.takeAnkiCommit(received));
+  ASSERT_EQ(number(received), 2u);
+  r.l2r.bytes.insert(r.l2r.bytes.end(), delayed.begin(), delayed.end());
+  r.run(100);
+  EXPECT_FALSE(r.right.takeAnkiCommit(received));
+}
+
+TEST(UnitLinkAnkiTest, ReceiptAckDoesNotGuaranteeSurvivalOfReceiverRestart) {
+  Rig r;
+  r.startBoth();
+  r.run(1000);
+  ASSERT_TRUE(r.left.sendAnkiCommit(commit(1), r.now));
+  r.run(300);
+  ASSERT_EQ(r.left.ankiCommitsPending(), 0u);
+  // The application has not consumed or saved the queued commit before this restart.
+  r.right.start(r.cfg(Role::Right), r.now);
+  r.run(2000);
+  AnkiCommit received;
+  EXPECT_FALSE(r.right.takeAnkiCommit(received));
+}
+
+TEST(UnitLinkAnkiTest, PressSequenceWrapAcceptsNewAndAcknowledgesOldPackets) {
+  Rig r;
+  r.startBoth();
+  r.run(1000);
+  uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+  const uint16_t sequences[] = {65534, 65535, 0, 1, 65535, 0, 1, 2};
+  for (size_t i = 0; i < sizeof(sequences) / sizeof(sequences[0]); i++) {
+    const uint16_t seq = sequences[i];
+    const size_t n = encodeAnkiKey(seq, AnkiAction::Good, buf);
+    r.r2l.put(buf, n);
+    r.left.update(r.now);
+    AnkiAction action;
+    EXPECT_EQ(r.left.takeAnkiKey(action), i < 4 || i == 7);
+    Parser parser;
+    bool acked = false;
+    while (!r.l2r.bytes.empty()) {
+      const uint8_t byte = r.l2r.bytes.front();
+      r.l2r.bytes.pop_front();
+      if (parser.push(byte)) {
+        uint16_t ack;
+        if (decodeAck(parser.frame(), ack, Type::AnkiKeyAck) && ack == seq) acked = true;
+      }
+    }
+    EXPECT_TRUE(acked);
+  }
+}
+
+TEST(UnitLinkAnkiTest, CommitSequenceWrapAcceptsNewAndAcknowledgesOldPackets) {
+  Rig r;
+  r.startBoth();
+  r.run(1000);
+  uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+  const uint16_t sequences[] = {65534, 65535, 0, 1, 65535, 0, 1, 2};
+  for (size_t i = 0; i < sizeof(sequences) / sizeof(sequences[0]); i++) {
+    const uint16_t seq = sequences[i];
+    const size_t n = encodeAnkiCommit(seq, commit(seq), buf);
+    r.l2r.put(buf, n);
+    r.right.update(r.now);
+    AnkiCommit received;
+    EXPECT_EQ(r.right.takeAnkiCommit(received), i < 4 || i == 7);
+    Parser parser;
+    bool acked = false;
+    while (!r.r2l.bytes.empty()) {
+      const uint8_t byte = r.r2l.bytes.front();
+      r.r2l.bytes.pop_front();
+      if (parser.push(byte)) {
+        uint16_t ack;
+        if (decodeAck(parser.frame(), ack, Type::AnkiCommitAck) && ack == seq) acked = true;
+      }
+    }
+    EXPECT_TRUE(acked);
+  }
+}
+
+TEST(UnitLinkAnkiTest, StorageAckWaitsForExplicitSaveAndRetriesAfterRestart) {
+  Rig r;
+  r.left.start(r.cfg(Role::Left), r.now);
+  auto rightConfig = r.cfg(Role::Right);
+  rightConfig.ankiStorageAck = true;
+  r.right.start(rightConfig, r.now);
+  r.run(1000);
+  ASSERT_TRUE(r.left.sendAnkiCommit(commit(1), r.now));
+  r.run(2000);
+  EXPECT_EQ(r.left.ankiCommitsPending(), 1u);
+  AnkiCommit received;
+  ASSERT_TRUE(r.right.peekAnkiCommit(received));
+  EXPECT_FALSE(r.right.takeAnkiCommit(received));
+  r.right.start(rightConfig, r.now);
+  r.run(2000);
+  ASSERT_TRUE(r.right.peekAnkiCommit(received));
+  EXPECT_EQ(number(received), 1u);
+  EXPECT_EQ(r.left.ankiCommitsPending(), 1u);
+  ASSERT_TRUE(r.right.confirmAnkiCommit());
+  r.run(1000);
+  EXPECT_EQ(r.left.ankiCommitsPending(), 0u);
+  EXPECT_FALSE(r.right.peekAnkiCommit(received));
+}
+
+TEST(UnitLinkAnkiTest, PressFromOldDisplayedCardCannotActOnNewCard) {
+  Rig r;
+  r.startBoth();
+  r.run(1000);
+  r.left.publishAnkiCard(card(1, AnkiFace::Answer), r.now);
+  r.run(500);
+  ASSERT_TRUE(r.right.sendAnkiKey(AnkiAction::Good, r.now));
+  const auto delayed = r.r2l.bytes;
+  r.r2l.bytes.clear();
+  r.left.publishAnkiCard(card(2), r.now);
+  r.run(100);
+  AnkiAction action;
+  EXPECT_FALSE(r.left.takeAnkiKey(action));
+  r.r2l.bytes.insert(r.r2l.bytes.end(), delayed.begin(), delayed.end());
+  r.run(500);
+  EXPECT_FALSE(r.left.takeAnkiKey(action));
+  ASSERT_TRUE(r.right.sendAnkiKey(AnkiAction::Reveal, r.now));
+  r.run(500);
+  ASSERT_TRUE(r.left.takeAnkiKey(action));
+  EXPECT_EQ(action, AnkiAction::Reveal);
+}
+
+TEST(UnitLinkAnkiTest, SessionTokenAndRatingFeedbackReachThePeer) {
+  Rig r;
+  auto leftConfig = r.cfg(Role::Left);
+  leftConfig.sessionToken = 0x12345678;
+  r.left.start(leftConfig, r.now);
+  r.right.start(r.cfg(Role::Right), r.now);
+  r.run(1000);
+  EXPECT_EQ(r.right.peerSessionToken(), leftConfig.sessionToken);
+  auto feedback = card(1, AnkiFace::Answer);
+  feedback.flags = ANKI_COMBINED | ANKI_AGAIN_SELECTED;
+  ASSERT_TRUE(r.left.publishAnkiCard(feedback, r.now));
+  r.run(500);
+  AnkiCard received;
+  ASSERT_TRUE(r.right.takeAnkiCard(received));
+  EXPECT_TRUE(received == feedback);
 }
