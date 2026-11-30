@@ -6,6 +6,7 @@
 #include <cstdio>
 
 #include "AnkiStudyActivity.h"
+#include "CrossPointSettings.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
@@ -16,6 +17,7 @@ AnkiLibraryActivity::AnkiLibraryActivity(GfxRenderer& renderer, MappedInputManag
 
 void AnkiLibraryActivity::onEnter() {
   ready = storage.initialize() && storage.discover();
+  storage.newCardsPerDay = SETTINGS.ankiNewCardLimit();
   uint32_t totals[anki::LANGUAGE_COUNT]{};
   for (size_t i = 0; i < storage.deckCount; ++i) {
     rows[i].label = storage.decks[i].title;

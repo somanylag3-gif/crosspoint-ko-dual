@@ -398,6 +398,28 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t removeReadBooksFromRecents = 0;
   // Move epub to /Read/ folder on SD card when finished (0 = disabled, 1 = enabled)
   uint8_t moveFinishedToReadFolder = 0;
+  // CrossPoint KO Dual: Anki new cards per study profile and day. Default unlimited (whole decks at once).
+  enum ANKI_NEW_CARDS {
+    ANKI_NEW_UNLIMITED = 0,
+    ANKI_NEW_20 = 1,
+    ANKI_NEW_50 = 2,
+    ANKI_NEW_100 = 3,
+    ANKI_NEW_CARDS_COUNT
+  };
+  uint8_t ankiNewCardsPerDay = ANKI_NEW_UNLIMITED;
+  // The limit as a card count; 0 = unlimited (anki::AnkiStorage::NEW_CARDS_UNLIMITED).
+  uint32_t ankiNewCardLimit() const {
+    switch (ankiNewCardsPerDay) {
+      case ANKI_NEW_20:
+        return 20;
+      case ANKI_NEW_50:
+        return 50;
+      case ANKI_NEW_100:
+        return 100;
+      default:
+        return 0;
+    }
+  }
   // Short press Back goes to file browser instead of home (0 = disabled, 1 = enabled)
   uint8_t backShortToFileBrowser = 0;
   // Image rendering mode in EPUB reader

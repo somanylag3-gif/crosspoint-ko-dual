@@ -120,9 +120,10 @@ There are no subcategories or separate Today review menu.
 ### Daily new-card limit (CrossPoint KO Dual)
 
 **Default: no limit**, as in UI v7 (`AnkiStorage::newCardsPerDay =
-NEW_CARDS_UNLIMITED`). There is no settings entry yet; a later one can offer e.g.
-20 (Anki's default), 50 or 100. New cards are counted even while unlimited, so a
-limit chosen later applies to the cards already introduced that day.
+NEW_CARDS_UNLIMITED`). Settings > General > "Anki new cards/day"
+(`ankiNewCardsPerDay`: Unlimited, 20, 50 or 100) changes it; the Anki menu reads it
+each time it opens. New cards are counted even while unlimited, so a limit chosen
+later applies to the cards already introduced that day.
 
 When a limit is set, at most that many new cards are introduced per study
 profile and day: each single deck, and Combined study of each language, has its
