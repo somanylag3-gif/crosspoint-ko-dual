@@ -68,8 +68,18 @@ bool AnkiStudyActivity::loadFont() {
   return true;
 }
 
+// The SD glyph bitmap cache (up to 32 KB) is shared by every SD font and lives as long as any SD font does; the
+// reader's SD font keeps it alive for the whole uptime. Glyphs of this Activity's fonts would stay in it after
+// they are removed (each font instance has its own cache key, never reused) and scatter small blocks across the
+// heap. Emptying it on entry and exit keeps those large CJK bitmaps from outliving the Activity; the cache refills
+// on demand.
+static void releaseSharedGlyphCache(GfxRenderer& renderer) {
+  if (auto* fcm = renderer.getFontCacheManager()) fcm->releaseSdFontCaches();
+}
+
 void AnkiStudyActivity::onEnter() {
   Activity::onEnter();
+  releaseSharedGlyphCache(renderer);
   lines = makeUniqueNoThrow<Line[]>(MAX_LINES);
   if (!lines || !loadFont()) {
     fail();
@@ -94,6 +104,7 @@ void AnkiStudyActivity::onExit() {
   font.reset();
   fontData.reset();
   lines.reset();
+  releaseSharedGlyphCache(renderer);
   Activity::onExit();
 }
 bool AnkiStudyActivity::allUp() const {
