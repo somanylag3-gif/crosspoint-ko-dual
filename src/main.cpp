@@ -1102,6 +1102,34 @@ void loop() {
         LOG_INF("DIAG", "steps set_channel=%d", static_cast<int>(esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE)));
         LOG_INF("DIAG", "steps esp_now_init=%d", static_cast<int>(esp_now_init()));
         printHeap("steps after esp_now_init");
+      } else if (cmd == "ESPNOW_BARE") {
+        // ESP-NOW without esp_netif_init() and without the default event loop: does it start, and does a
+        // broadcast send complete? From a fresh boot only; stop with CMD:ESPNOW_STEPS_OFF.
+        printHeap("bare start");
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        LOG_INF("DIAG", "bare esp_wifi_init=%d", static_cast<int>(esp_wifi_init(&cfg)));
+        printHeap("bare after esp_wifi_init");
+        esp_wifi_set_storage(WIFI_STORAGE_RAM);
+        LOG_INF("DIAG", "bare esp_wifi_set_mode=%d", static_cast<int>(esp_wifi_set_mode(WIFI_MODE_STA)));
+        LOG_INF("DIAG", "bare esp_wifi_start=%d", static_cast<int>(esp_wifi_start()));
+        printHeap("bare after esp_wifi_start");
+        LOG_INF("DIAG", "bare set_channel=%d", static_cast<int>(esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE)));
+        LOG_INF("DIAG", "bare esp_now_init=%d", static_cast<int>(esp_now_init()));
+        static volatile int sendStatus = -1;
+        esp_now_register_send_cb(
+            [](const esp_now_send_info_t*, esp_now_send_status_t status) { sendStatus = static_cast<int>(status); });
+        esp_now_peer_info_t peer = {};
+        memset(peer.peer_addr, 0xFF, ESP_NOW_ETH_ALEN);
+        peer.channel = 0;
+        peer.ifidx = WIFI_IF_STA;
+        LOG_INF("DIAG", "bare add broadcast peer=%d", static_cast<int>(esp_now_add_peer(&peer)));
+        const uint8_t ping[] = {'K', 'O', 'D', 'U', 'A', 'L'};
+        LOG_INF("DIAG", "bare esp_now_send=%d", static_cast<int>(esp_now_send(peer.peer_addr, ping, sizeof(ping))));
+        const unsigned long waitStart = millis();
+        while (sendStatus < 0 && millis() - waitStart < 500) delay(5);
+        LOG_INF("DIAG", "bare send callback status=%d (0=success, 1=fail, -1=none) after %lums", sendStatus,
+                millis() - waitStart);
+        printHeap("bare after esp_now_init + send");
       } else if (cmd == "ESPNOW_STEPS_OFF") {
         printHeap("steps_off start");
         LOG_INF("DIAG", "steps_off esp_now_deinit=%d", static_cast<int>(esp_now_deinit()));
