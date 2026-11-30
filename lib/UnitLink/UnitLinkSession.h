@@ -35,6 +35,7 @@ struct Config {
   DisplayState display;         // this unit's night mode and frontlight
   bool ankiStorageAck = false;  // right ACKs only after confirmAnkiCommit(), not RAM receipt
   uint32_t sessionToken = 0;
+  uint32_t unitId = 0;  // this unit's SD-card unit id (Anki review journal), carried in Hello
 };
 
 class Session {
@@ -179,6 +180,21 @@ class Session {
   bool peekAnkiCommit(AnkiCommit& commit) const;
   bool confirmAnkiCommit();
 
+  // --- Journal exchange (merging progress studied separately) ---
+  // The peer's unit id from its Hello; 0 until heard or when it has none.
+  uint32_t peerUnitId() const { return peerUnit; }
+  // Left unit: ask for the right unit's journal entries from `from` (1-based), up to JOURNAL_WINDOW of them. Nothing
+  // confirms a request: the left unit asks again for whatever did not arrive.
+  bool requestJournal(uint32_t from, uint8_t count, uint32_t nowMs);
+  // Right unit: the newest request not yet taken.
+  bool takeJournalRequest(uint32_t& from, uint8_t& count);
+  // Right unit: one entry, then the end marker with its journal's size.
+  bool sendJournalEntry(uint32_t seq, const uint8_t* entry);
+  bool sendJournalEnd(uint32_t total);
+  // Left unit: entries in arrival order (up to JOURNAL_WINDOW wait), and the newest end marker.
+  bool takeJournalEntry(uint32_t& seq, uint8_t* entry);
+  bool takeJournalEnd(uint32_t& total);
+
  private:
   uint32_t peerToken = 0;
   bool havePeerToken = false;
@@ -222,6 +238,19 @@ class Session {
   std::string bookPath;       // the open book
   std::string requestedPath;  // the newest path received
   uint32_t peerBookId = 0;
+  uint32_t peerUnit = 0;
+  // Journal exchange.
+  uint32_t journalReqFrom = 0;
+  uint8_t journalReqCount = 0;
+  bool journalReqReady = false;
+  struct JournalIn {
+    uint32_t seq;
+    uint8_t entry[JOURNAL_ENTRY_LEN];
+  };
+  JournalIn journalIn[JOURNAL_WINDOW];
+  size_t journalInCount = 0;
+  uint32_t journalEndTotal = 0;
+  bool journalEndReady = false;
   bool bookRequested = false;
   uint32_t peerFresh = 0;
 

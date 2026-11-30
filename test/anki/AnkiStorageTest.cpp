@@ -415,7 +415,7 @@ int main(int argc, char** argv) {
     assert(unit.load(unit.decks[deck].id, true, card.id, mine) == LoadResult::Valid && mine.reviews == 1);
     // A card this unit does not have (unknown deck) cannot be applied.
     remote.fingerprint ^= 0x5A5A5A5A;
-    assert(!unit.applyRemote(remote, result, stored));
+    assert(unit.applyRemote(remote, result, stored) && result == MergeResult::Rejected);
     // Leave no later-dated progress behind for the checks that follow (they study on earlier days).
     const auto progress = testSdRoot / "Anki/progress";
     std::filesystem::remove(progress / "individual" / unit.decks[deck].id / (std::to_string(card.id) + ".bin"));

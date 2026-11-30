@@ -778,6 +778,8 @@ STR_ANKI_LINK_WAIT: "같은 학습 모드의 상대 기기를 기다리는 중..
 STR_ANKI_LINK_HIDDEN: "정답 공개 대기 중"
 STR_ANKI_LINK_SAVING: "내 기기 저장 완료. 상대 저장 대기 중; 뒤로 = 종료"
 STR_ANKI_LINK_RETRY: "SD 저장 실패. 재시도 중; 뒤로 = 종료"
+STR_ANKI_SYNCING: "기록 맞추는 중"
+STR_ANKI_SYNC_FAILED: "기록 맞추기 실패. 뒤로 = 종료"
 STR_ANKI_COMBINED: "전체 학습"
 STR_ANKI_JAPANESE: "일본어"
 STR_ANKI_ENGLISH: "영어"

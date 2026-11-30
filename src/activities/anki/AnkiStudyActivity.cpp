@@ -10,6 +10,8 @@
 #ifdef UNITLINK_ESPNOW
 #include <HalEspNowLink.h>
 #include <UnitLinkSession.h>
+
+#include "anki/AnkiSync.h"
 #endif
 
 #include <algorithm>
@@ -40,6 +42,9 @@ struct AnkiStudyActivity::Link {
   HalEspNowLink port;
   unitlink::Session session{port};
   bool ownsRadio = false;
+  // Left unit: merging separately studied progress before the first card (see anki/AnkiSync.h).
+  anki::JournalSync sync;
+  bool syncStarted = false;
   ~Link() {
     if (ownsRadio) {
       session.stop();
@@ -324,6 +329,7 @@ bool AnkiStudyActivity::startLink() {
   config.bookId = storage.profileHash(selectedDeck, combined, language);
   config.ankiStorageAck = true;
   config.sessionToken = esp_random() | 1u;
+  config.unitId = storage.deviceId();
   link->session.start(config, millis());
   lastRemoteActivity = millis();
   return true;
@@ -349,12 +355,35 @@ void AnkiStudyActivity::publishCard() {
 #endif
 }
 
+bool AnkiStudyActivity::journalSyncDone() const {
+#ifdef UNITLINK_ESPNOW
+  if (mode != Mode::Left) return true;
+  return link && link->syncStarted && link->sync.phase() == anki::JournalSync::Phase::Done;
+#else
+  return true;
+#endif
+}
+
 bool AnkiStudyActivity::pollLink() {
 #ifdef UNITLINK_ESPNOW
   if (!link) return false;
   auto& session = link->session;
   session.update(millis());
   const bool up = session.isLinked();
+  if (mode == Mode::Left && up && !link->syncStarted) {
+    link->sync.begin(storage, session, millis());
+    link->syncStarted = true;
+    requestUpdate();
+  }
+  if (mode == Mode::Left && link->syncStarted && !link->sync.finished()) {
+    const auto before = link->sync.phase();
+    const uint32_t pulled = link->sync.pulled(), pushed = link->sync.pushed();
+    link->sync.update(millis());
+    if (link->sync.phase() != before || link->sync.pulled() / 16 != pulled / 16 ||
+        link->sync.pushed() / 16 != pushed / 16)
+      requestUpdate();  // the date screen shows the progress (redrawn every 16 entries)
+    lastRemoteActivity = millis();
+  }
   if (up && !link->port.peerLocked()) {
     uint8_t peer[6];
     if (link->port.lastSender(peer)) link->port.lockPeer(peer);
@@ -386,8 +415,7 @@ bool AnkiStudyActivity::pollLink() {
     unitlink::AnkiCommit commit;
     remoteSavePending = session.peekAnkiCommit(commit);
     if (remoteSavePending && anki::remoteSaveDue(saveFailed, millis(), lastSaveFailure)) {
-      if (bool(commit.flags & unitlink::ANKI_COMBINED) != combined ||
-          !storage.installRemote(commit.deckHash, combined, commit.state)) {
+      if (anki::storeCommit(storage, commit, session.peerUnitId()) == anki::StoreResult::Failed) {
         saveFailed = true;
         lastSaveFailure = millis();
         LOG_ERR("ANKI", "Remote progress write failed; sender retains evaluation");
@@ -399,6 +427,7 @@ bool AnkiStudyActivity::pollLink() {
       }
       requestUpdate();
     }
+    if (!anki::serveJournal(storage, session)) LOG_ERR("ANKI", "Journal request not answered (SD read failed)");
     unitlink::AnkiCard card;
     if (session.takeAnkiCard(card)) {
       lastRemoteActivity = millis();
@@ -550,6 +579,10 @@ void AnkiStudyActivity::loop() {
         value = '0' + (value - '0' + (action == Button::Up ? 1 : 9)) % 10;
       }
       if (action == Button::Confirm) {
+        if (!journalSyncDone()) {  // the left unit starts only after merging the right unit's progress
+          requestUpdate();
+          return;
+        }
         anki::ReviewState last;
         if (storage.calendar(last) == anki::LoadResult::Error) {
           fail();
@@ -617,13 +650,15 @@ void AnkiStudyActivity::studyAction(Button action) {
         LOG_ERR("ANKI", "Daily new-card counter not saved (%u today)", static_cast<unsigned>(storage.newCardsToday()));
       // This unit's own evaluation (Single study or the Dual left unit) goes into its review journal, so another
       // unit can merge it later. Best effort like the counter: the answer is already saved.
-      if (storage.deviceId() && !storage.appendJournal(current.deck, combined, today, rating, state, next))
+      uint32_t journalSeq = 0;
+      if (storage.deviceId() && !storage.appendJournal(current.deck, combined, today, rating, state, next, &journalSeq))
         LOG_ERR("ANKI", "Review journal entry not saved");
 #ifdef UNITLINK_ESPNOW
       if (link) {
         unitlink::AnkiCommit commit;
         commit.deckHash = storage.decks[current.deck].fingerprint;
         commit.flags = combined ? unitlink::ANKI_COMBINED : 0;
+        commit.journalSeq = journalSeq;
         anki::encodeState(next, commit.state);
         if (!link->session.sendAnkiCommit(commit, millis())) {
           fail();
@@ -726,6 +761,20 @@ void AnkiStudyActivity::render(RenderLock&&) {
       const int underlineY = y + renderer.getLineHeight(dateFont) + 6;
       renderer.drawLine(digitX, underlineY, digitX + digitWidth - 1, underlineY, 2, true);
       if (invalidDate) renderer.drawText(UI_FONT_ID, body.x, underlineY + 24, tr(STR_ANKI_DATE_RANGE));
+#ifdef UNITLINK_ESPNOW
+      if (mode == Mode::Left && link && link->syncStarted && !journalSyncDone()) {
+        char status[96];
+        const auto& sync = link->sync;
+        if (sync.phase() == anki::JournalSync::Phase::Failed) {
+          std::snprintf(status, sizeof(status), "%s", tr(STR_ANKI_SYNC_FAILED));
+        } else {
+          std::snprintf(status, sizeof(status), "%s %lu/%lu, %lu/%lu", tr(STR_ANKI_SYNCING),
+                        static_cast<unsigned long>(sync.pulled()), static_cast<unsigned long>(sync.pullTotal()),
+                        static_cast<unsigned long>(sync.pushed()), static_cast<unsigned long>(sync.pushTotal()));
+        }
+        renderer.drawText(UI_FONT_ID, body.x, underlineY + 56, status);
+      }
+#endif
       break;
     }
     case View::Study: {

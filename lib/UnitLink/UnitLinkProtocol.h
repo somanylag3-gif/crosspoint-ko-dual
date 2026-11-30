@@ -12,7 +12,7 @@ namespace unitlink {
 constexpr uint8_t SOF = 0xA5;
 constexpr size_t MAX_PAYLOAD = 200;  // room for a book path
 constexpr size_t FRAME_OVERHEAD = 5;
-constexpr uint8_t PROTOCOL_VERSION = 8;  // Anki input context and selected-rating feedback
+constexpr uint8_t PROTOCOL_VERSION = 9;  // 9: unit id in Hello, Anki journal exchange (24..26)
 
 enum class Type : uint8_t {
   Hello = 1,  // pairing and heartbeat: role, version, book id, layout hash, whether the sender considers itself linked
@@ -40,9 +40,13 @@ enum class Type : uint8_t {
   AnkiKeyAck = 21,     // echoes the seq of an AnkiKey
   AnkiCommit = 22,     // left -> right: a saved evaluation and the card's new 64-byte progress state
   AnkiCommitAck = 23,  // echoes the seq of an AnkiCommit
+  // Merging progress studied separately (journal exchange, see docs/ko-dual/anki-dual-design.md).
+  JournalReq = 24,   // left -> right: send your journal entries from this seq, so many of them
+  JournalData = 25,  // right -> left: one journal entry (its seq and the 160-byte record)
+  JournalEnd = 26,   // right -> left: how many entries the right unit's journal holds (ends each answer)
 };
 
-constexpr size_t HELLO_LEN = 20;
+constexpr size_t HELLO_LEN = 24;
 constexpr size_t PAGE_STATE_LEN = 6;
 constexpr size_t LAYOUT_BLOB_LEN = 46;  // 14 one-byte text settings and a 32-byte SD font name
 constexpr size_t LAYOUT_LEN = 2 + LAYOUT_BLOB_LEN;
@@ -55,11 +59,15 @@ constexpr size_t MARKS_MAX_TOTAL = 16384;
 constexpr size_t FILE_REQ_LEN = 9;     // book id, offset, chunk count
 constexpr size_t FILE_HEADER_LEN = 8;  // total size of the file, offset of this chunk
 constexpr size_t FILE_CHUNK_DATA = MAX_PAYLOAD - FILE_HEADER_LEN;
-constexpr uint8_t FILE_WINDOW = 24;                     // chunks asked for at once; the receive side holds this many
-constexpr size_t ANKI_CARD_LEN = 20;                    // seq, deck hash, card id, day, face, flags
-constexpr size_t ANKI_KEY_LEN = 5;                      // seq, action, displayed card sequence
-constexpr size_t ANKI_STATE_LEN = 64;                   // one anki progress slot (X4PRG2), carried opaque
-constexpr size_t ANKI_COMMIT_LEN = 7 + ANKI_STATE_LEN;  // seq, deck hash, flags, state
+constexpr uint8_t FILE_WINDOW = 24;                      // chunks asked for at once; the receive side holds this many
+constexpr size_t ANKI_CARD_LEN = 20;                     // seq, deck hash, card id, day, face, flags
+constexpr size_t ANKI_KEY_LEN = 5;                       // seq, action, displayed card sequence
+constexpr size_t ANKI_STATE_LEN = 64;                    // one anki progress slot (X4PRG2), carried opaque
+constexpr size_t ANKI_COMMIT_LEN = 11 + ANKI_STATE_LEN;  // seq, deck hash, flags, journal seq, state
+constexpr size_t JOURNAL_ENTRY_LEN = 160;                // anki::JOURNAL_ENTRY_BYTES, carried opaque
+constexpr size_t JOURNAL_REQ_LEN = 5;                    // from seq, count
+constexpr size_t JOURNAL_DATA_LEN = 4 + JOURNAL_ENTRY_LEN;  // seq, entry
+constexpr uint8_t JOURNAL_WINDOW = 4;                       // entries asked for at once
 
 // Every message has a fixed payload size except Book (a path). Checking the size as soon as it arrives lets the parser
 // drop a stray SOF from line noise at once instead of waiting for a long payload that will never come.
@@ -104,6 +112,12 @@ inline bool lengthAllowed(Type type, size_t len) {
       return len == ANKI_KEY_LEN;
     case Type::AnkiCommit:
       return len == ANKI_COMMIT_LEN;
+    case Type::JournalReq:
+      return len == JOURNAL_REQ_LEN;
+    case Type::JournalData:
+      return len == JOURNAL_DATA_LEN;
+    case Type::JournalEnd:
+      return len == 4;
     case Type::AnkiCardAck:
     case Type::AnkiKeyAck:
     case Type::AnkiCommitAck:
@@ -286,6 +300,7 @@ struct Hello {
   bool linked = false;      // the sender has heard a compatible Hello and considers the link up
   DisplayState display;
   uint32_t sessionToken = 0;
+  uint32_t unitId = 0;  // the sender's SD-card unit id (Anki review journal); 0 when it has none
 };
 
 inline size_t encodeHello(const Hello& h, uint8_t* out) {
@@ -301,6 +316,7 @@ inline size_t encodeHello(const Hello& h, uint8_t* out) {
   p[14] = h.display.warmth;
   p[15] = h.display.locked ? 1 : 0;
   put32(p + 16, h.sessionToken);
+  put32(p + 20, h.unitId);
   return encode(Type::Hello, p, sizeof(p), out);
 }
 
@@ -320,6 +336,7 @@ inline bool decodeHello(const Frame& f, Hello& h) {
   h.display.warmth = f.payload[14];
   h.display.locked = f.payload[15] != 0;
   h.sessionToken = get32(f.payload + 16);
+  h.unitId = get32(f.payload + 20);
   return true;
 }
 
@@ -590,25 +607,77 @@ inline bool decodeAnkiKey(const Frame& f, uint16_t& seq, AnkiAction& action, uin
 
 struct AnkiCommit {
   uint32_t deckHash = 0;
-  uint8_t flags = 0;                   // AnkiCardFlags
+  uint8_t flags = 0;  // ANKI_COMBINED, or ANKI_COMMIT_MARKS
+  // The left unit's journal entry this state belongs to (0 = none, e.g. a merged result). The right unit then holds
+  // the left unit's entries up to it and records that, so a later sync never sends them back to be applied again.
+  uint32_t journalSeq = 0;
   uint8_t state[ANKI_STATE_LEN] = {};  // the card's new progress slot, exactly as the left unit wrote it
 };
+// A commit that carries the end of a journal exchange instead of a card: state[0..3] "X4SM", then the left unit's
+// id, the left journal entries the right unit now holds and the right journal entries the left unit applied (u32 LE).
+// The right unit stores them as its marks for the left unit before confirming.
+constexpr uint8_t ANKI_COMMIT_MARKS = 0x80;
 
 inline size_t encodeAnkiCommit(uint16_t seq, const AnkiCommit& c, uint8_t* out) {
   uint8_t p[ANKI_COMMIT_LEN];
   put16(p, seq);
   put32(p + 2, c.deckHash);
   p[6] = c.flags;
-  memcpy(p + 7, c.state, ANKI_STATE_LEN);
+  put32(p + 7, c.journalSeq);
+  memcpy(p + 11, c.state, ANKI_STATE_LEN);
   return encode(Type::AnkiCommit, p, sizeof(p), out);
 }
 
 inline bool decodeAnkiCommit(const Frame& f, uint16_t& seq, AnkiCommit& c) {
-  if (f.type != Type::AnkiCommit || f.len != ANKI_COMMIT_LEN || (f.payload[6] & ~ANKI_COMBINED)) return false;
+  if (f.type != Type::AnkiCommit || f.len != ANKI_COMMIT_LEN || (f.payload[6] & ~(ANKI_COMBINED | ANKI_COMMIT_MARKS)))
+    return false;
   seq = get16(f.payload);
   c.deckHash = get32(f.payload + 2);
   c.flags = f.payload[6];
-  memcpy(c.state, f.payload + 7, ANKI_STATE_LEN);
+  c.journalSeq = get32(f.payload + 7);
+  memcpy(c.state, f.payload + 11, ANKI_STATE_LEN);
+  return true;
+}
+
+// --- Journal exchange ---
+inline size_t encodeJournalReq(uint32_t from, uint8_t count, uint8_t* out) {
+  uint8_t p[JOURNAL_REQ_LEN];
+  put32(p, from);
+  p[4] = count;
+  return encode(Type::JournalReq, p, sizeof(p), out);
+}
+
+inline bool decodeJournalReq(const Frame& f, uint32_t& from, uint8_t& count) {
+  if (f.type != Type::JournalReq || f.len != JOURNAL_REQ_LEN || !f.payload[4] || f.payload[4] > JOURNAL_WINDOW)
+    return false;
+  from = get32(f.payload);
+  count = f.payload[4];
+  return from != 0;
+}
+
+inline size_t encodeJournalData(uint32_t seq, const uint8_t* entry, uint8_t* out) {
+  uint8_t p[JOURNAL_DATA_LEN];
+  put32(p, seq);
+  memcpy(p + 4, entry, JOURNAL_ENTRY_LEN);
+  return encode(Type::JournalData, p, sizeof(p), out);
+}
+
+inline bool decodeJournalData(const Frame& f, uint32_t& seq, uint8_t* entry) {
+  if (f.type != Type::JournalData || f.len != JOURNAL_DATA_LEN) return false;
+  seq = get32(f.payload);
+  memcpy(entry, f.payload + 4, JOURNAL_ENTRY_LEN);
+  return seq != 0;
+}
+
+inline size_t encodeJournalEnd(uint32_t total, uint8_t* out) {
+  uint8_t p[4];
+  put32(p, total);
+  return encode(Type::JournalEnd, p, sizeof(p), out);
+}
+
+inline bool decodeJournalEnd(const Frame& f, uint32_t& total) {
+  if (f.type != Type::JournalEnd || f.len != 4) return false;
+  total = get32(f.payload);
   return true;
 }
 

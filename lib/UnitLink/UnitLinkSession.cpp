@@ -48,6 +48,10 @@ void Session::start(const Config& config, uint32_t nowMs) {
   ankiCommitInCount = 0;
   haveAnkiCommitSeq = false;
   ankiCommitAwaitingStorage = false;
+  peerUnit = 0;
+  journalReqReady = false;
+  journalInCount = 0;
+  journalEndReady = false;
   sendHello(nowMs);
 }
 
@@ -100,6 +104,7 @@ void Session::sendHello(uint32_t nowMs) {
   h.linked = currentStatus == Status::Linked;
   h.display = cfg.display;
   h.sessionToken = cfg.sessionToken;
+  h.unitId = cfg.unitId;
   uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
   sendBytes(buf, encodeHello(h, buf));
   lastHelloTx = nowMs;
@@ -348,6 +353,7 @@ void Session::handleFrame(const Frame& f, uint32_t nowMs) {
       self.layoutHash = cfg.layoutHash;
       reasons = unitlink::incompatibleReasons(self, peer);
       peerBookId = peer.bookId;
+      peerUnit = peer.unitId;
       lastRx = nowMs;
       if (reasons) {
         currentStatus = Status::Incompatible;
@@ -602,6 +608,32 @@ void Session::handleFrame(const Frame& f, uint32_t nowMs) {
       }
       return;
     }
+    case Type::JournalReq: {
+      uint32_t from;
+      uint8_t count;
+      if (cfg.role != Role::Right || !decodeJournalReq(f, from, count)) return;
+      lastRx = nowMs;
+      journalReqFrom = from;
+      journalReqCount = count;
+      journalReqReady = true;
+      return;
+    }
+    case Type::JournalData: {
+      if (cfg.role != Role::Left) return;
+      JournalIn in;
+      if (!decodeJournalData(f, in.seq, in.entry)) return;
+      lastRx = nowMs;
+      if (journalInCount < JOURNAL_WINDOW) journalIn[journalInCount++] = in;  // overflow: asked for again
+      return;
+    }
+    case Type::JournalEnd: {
+      uint32_t total;
+      if (cfg.role != Role::Left || !decodeJournalEnd(f, total)) return;
+      lastRx = nowMs;
+      journalEndTotal = total;
+      journalEndReady = true;
+      return;
+    }
     case Type::KeyAck: {
       uint16_t seq;
       if (!decodeAck(f, seq, Type::KeyAck)) return;
@@ -805,6 +837,55 @@ bool Session::confirmAnkiCommit() {
   haveAnkiCommitSeq = true;
   uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
   sendBytes(buf, encodeAck(lastAnkiCommitSeq, buf, Type::AnkiCommitAck));
+  return true;
+}
+
+// --- Journal exchange ---
+
+bool Session::requestJournal(uint32_t from, uint8_t count, uint32_t nowMs) {
+  (void)nowMs;
+  if (currentStatus != Status::Linked || cfg.role != Role::Left || !from || !count || count > JOURNAL_WINDOW)
+    return false;
+  uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+  sendBytes(buf, encodeJournalReq(from, count, buf));
+  return true;
+}
+
+bool Session::takeJournalRequest(uint32_t& from, uint8_t& count) {
+  if (!journalReqReady) return false;
+  from = journalReqFrom;
+  count = journalReqCount;
+  journalReqReady = false;
+  return true;
+}
+
+bool Session::sendJournalEntry(uint32_t seq, const uint8_t* entry) {
+  if (currentStatus != Status::Linked || cfg.role != Role::Right || !seq) return false;
+  uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+  sendBytes(buf, encodeJournalData(seq, entry, buf));
+  return true;
+}
+
+bool Session::sendJournalEnd(uint32_t total) {
+  if (currentStatus != Status::Linked || cfg.role != Role::Right) return false;
+  uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+  sendBytes(buf, encodeJournalEnd(total, buf));
+  return true;
+}
+
+bool Session::takeJournalEntry(uint32_t& seq, uint8_t* entry) {
+  if (!journalInCount) return false;
+  seq = journalIn[0].seq;
+  memcpy(entry, journalIn[0].entry, JOURNAL_ENTRY_LEN);
+  for (size_t i = 1; i < journalInCount; i++) journalIn[i - 1] = journalIn[i];
+  journalInCount--;
+  return true;
+}
+
+bool Session::takeJournalEnd(uint32_t& total) {
+  if (!journalEndReady) return false;
+  total = journalEndTotal;
+  journalEndReady = false;
   return true;
 }
 

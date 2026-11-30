@@ -506,7 +506,7 @@ bool AnkiStorage::readJournal(uint32_t seq, JournalEntry& entry) {
 }
 
 bool AnkiStorage::appendJournal(int deck, bool combined, int32_t day, Rating rating, const ReviewState& before,
-                                const ReviewState& after) {
+                                const ReviewState& after, uint32_t* seq) {
   uint32_t count;
   if (!unitId || deck < 0 || static_cast<size_t>(deck) >= deckCount || !journalCount(count) ||
       !Storage.ensureDirectoryExists(SYNC_DIR))
@@ -533,7 +533,9 @@ bool AnkiStorage::appendJournal(int deck, bool combined, int32_t day, Rating rat
     if (!file.close()) return false;
   }
   auto file = Storage.open(JOURNAL_PATH);
-  return file && journalEntryAt(file, count, check) && check.after.sequence == after.sequence;
+  if (!file || !journalEntryAt(file, count, check) || check.after.sequence != after.sequence) return false;
+  if (seq) *seq = count + 1;
+  return true;
 }
 
 bool AnkiStorage::loadPeer(uint32_t peerId, uint32_t& received, uint32_t& sent) {
@@ -595,13 +597,14 @@ bool AnkiStorage::savePeer(uint32_t peerId, uint32_t received, uint32_t sent) {
 bool AnkiStorage::applyRemote(const JournalEntry& entry, MergeResult& result, ReviewState& stored) {
   result = MergeResult::Rejected;
   CardRef ref;
-  if (!findCard(entry.fingerprint, entry.after.cardId, ref)) return false;
+  // A deck this SD card does not hold: nothing to apply. Not an error, or a sync would stop at this entry forever.
+  if (!findCard(entry.fingerprint, entry.after.cardId, ref)) return true;
   const char* deck = decks[ref.deck].id;
   ReviewState local;
   if (load(deck, entry.combined, entry.after.cardId, local) == LoadResult::Error) return false;
   ReviewState merged;
   result = mergeRemote(local, entry, merged);
-  if (result == MergeResult::Rejected) return false;
+  if (result == MergeResult::Rejected) return true;  // an entry that cannot apply here (logged by the caller)
   if (result == MergeResult::Skipped) {
     stored = local;
     return true;

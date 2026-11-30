@@ -505,3 +505,137 @@ TEST(UnitLinkAnkiTest, SessionTokenAndRatingFeedbackReachThePeer) {
   ASSERT_TRUE(r.right.takeAnkiCard(received));
   EXPECT_TRUE(received == feedback);
 }
+
+// --- Journal exchange (merging progress studied separately) ---
+
+namespace {
+void fillEntry(uint8_t* e, uint32_t seq) {
+  for (size_t i = 0; i < JOURNAL_ENTRY_LEN; i++) e[i] = static_cast<uint8_t>(seq * 31 + i);
+}
+
+// A right unit that answers every request from a journal of `total` entries, as the Anki study screen does.
+void serve(Session& right, uint32_t total) {
+  uint32_t from;
+  uint8_t count;
+  while (right.takeJournalRequest(from, count)) {
+    for (uint32_t seq = from; seq < from + count && seq <= total; seq++) {
+      uint8_t e[JOURNAL_ENTRY_LEN];
+      fillEntry(e, seq);
+      right.sendJournalEntry(seq, e);
+    }
+    right.sendJournalEnd(total);
+  }
+}
+}  // namespace
+
+TEST(UnitLinkJournalTest, UnitIdsTravelInHello) {
+  Rig r;
+  Config lc = r.cfg(Role::Left), rc = r.cfg(Role::Right);
+  lc.unitId = 0xA11CE;
+  rc.unitId = 0x0B0B;
+  r.left.start(lc, r.now);
+  r.right.start(rc, r.now);
+  EXPECT_EQ(r.left.peerUnitId(), 0u);
+  r.run(1000);
+  ASSERT_TRUE(r.left.isLinked());
+  EXPECT_EQ(r.left.peerUnitId(), 0x0B0Bu);
+  EXPECT_EQ(r.right.peerUnitId(), 0xA11CEu);
+}
+
+TEST(UnitLinkJournalTest, RequestAndEntriesTravelTheRightWayOnly) {
+  Rig r;
+  r.startBoth();
+  r.run(1000);
+  uint8_t e[JOURNAL_ENTRY_LEN];
+  fillEntry(e, 1);
+  EXPECT_FALSE(r.right.requestJournal(1, 4, r.now));
+  EXPECT_FALSE(r.left.sendJournalEntry(1, e));
+  EXPECT_FALSE(r.left.sendJournalEnd(0));
+  EXPECT_FALSE(r.left.requestJournal(0, 4, r.now));                   // seqs start at 1
+  EXPECT_FALSE(r.left.requestJournal(1, JOURNAL_WINDOW + 1, r.now));  // at most one window
+  ASSERT_TRUE(r.left.requestJournal(3, 2, r.now));
+  r.run(100);
+  uint32_t from;
+  uint8_t count;
+  ASSERT_TRUE(r.right.takeJournalRequest(from, count));
+  EXPECT_EQ(from, 3u);
+  EXPECT_EQ(count, 2);
+  EXPECT_FALSE(r.right.takeJournalRequest(from, count));
+}
+
+TEST(UnitLinkJournalTest, EntriesArriveInOrderFollowedByTheTotal) {
+  Rig r;
+  r.startBoth();
+  r.run(1000);
+  ASSERT_TRUE(r.left.requestJournal(5, 4, r.now));
+  r.run(50);
+  serve(r.right, 7);  // only 5, 6, 7 exist
+  r.run(100);
+  std::vector<uint32_t> seqs;
+  uint32_t seq;
+  uint8_t e[JOURNAL_ENTRY_LEN], expected[JOURNAL_ENTRY_LEN];
+  while (r.left.takeJournalEntry(seq, e)) {
+    fillEntry(expected, seq);
+    EXPECT_EQ(std::memcmp(e, expected, JOURNAL_ENTRY_LEN), 0);
+    seqs.push_back(seq);
+  }
+  EXPECT_EQ(seqs, (std::vector<uint32_t>{5, 6, 7}));
+  uint32_t total;
+  ASSERT_TRUE(r.left.takeJournalEnd(total));
+  EXPECT_EQ(total, 7u);
+  EXPECT_FALSE(r.left.takeJournalEnd(total));
+}
+
+TEST(UnitLinkJournalTest, TheWholeJournalArrivesOverALossyCableWhenTheLeftUnitAsksAgain) {
+  Rig r;
+  r.l2r.lossPercent = 30;
+  r.r2l.lossPercent = 30;
+  r.startBoth();
+  r.run(10000);
+  ASSERT_TRUE(r.left.isLinked());
+  const uint32_t total = 37;
+  uint32_t next = 1;  // the left unit's position: everything before it has arrived
+  bool knowTotal = false;
+  uint32_t lastAsk = 0;
+  for (int round = 0; round < 3000 && !(knowTotal && next > total); round++) {
+    if (r.now - lastAsk >= 300) {  // nothing new for a while: ask again from where it stands
+      r.left.requestJournal(next, JOURNAL_WINDOW, r.now);
+      lastAsk = r.now;
+    }
+    r.run(20);
+    serve(r.right, total);
+    r.run(20);
+    uint32_t seq;
+    uint8_t e[JOURNAL_ENTRY_LEN], expected[JOURNAL_ENTRY_LEN];
+    while (r.left.takeJournalEntry(seq, e)) {
+      if (seq != next) continue;  // a gap or a repeat: only the next one in order is taken
+      fillEntry(expected, seq);
+      ASSERT_EQ(std::memcmp(e, expected, JOURNAL_ENTRY_LEN), 0);
+      next++;
+      lastAsk = 0;  // progress: ask for the next window at once
+    }
+    uint32_t t;
+    if (r.left.takeJournalEnd(t)) {
+      EXPECT_EQ(t, total);
+      knowTotal = true;
+    }
+  }
+  EXPECT_TRUE(knowTotal);
+  EXPECT_EQ(next, total + 1);
+}
+
+TEST(UnitLinkJournalTest, MarksCommitFlagIsAccepted) {
+  uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+  AnkiCommit c;
+  c.flags = ANKI_COMMIT_MARKS;
+  std::memcpy(c.state, "X4SM", 4);
+  Parser parser;
+  const size_t n = encodeAnkiCommit(3, c, buf);
+  bool got = false;
+  for (size_t i = 0; i < n; i++) got = parser.push(buf[i]);
+  ASSERT_TRUE(got);
+  uint16_t seq;
+  AnkiCommit back;
+  ASSERT_TRUE(decodeAnkiCommit(parser.frame(), seq, back));
+  EXPECT_EQ(back.flags, ANKI_COMMIT_MARKS);
+}

@@ -65,3 +65,11 @@ if args.arduino_json and args.deck_fixtures:
                   repo / 'lib/UnitLink/UnitLinkSession.cpp', repo / 'test/anki/AnkiDualTest.cpp',
                   '-lbcrypt', '-o', dual], 'dual-build.log')
     run([dual, out / ('dual-sd-' + uuid.uuid4().hex), pathlib.Path(args.deck_fixtures).resolve()], 'dual-test.log')
+    sync = out / 'anki-sync.exe'
+    run(prefix + ['-std=c++20', '-O2', '-UNDEBUG', '-DANKI_SYNC_HOST_TEST', '-I' + str(repo / 'test/anki/stubs'),
+                  '-I' + str(repo / 'lib/Memory'), '-I' + str(repo / 'lib/UnitLink'),
+                  '-I' + str(pathlib.Path(args.arduino_json).resolve()),
+                  repo / 'src/anki/AnkiCore.cpp', repo / 'src/anki/AnkiStorage.cpp', repo / 'src/anki/AnkiSync.cpp',
+                  repo / 'lib/UnitLink/UnitLinkSession.cpp', repo / 'test/anki/AnkiSyncTest.cpp',
+                  '-lbcrypt', '-o', sync], 'sync-build.log')
+    run([sync, out / ('sync-sd-' + uuid.uuid4().hex), pathlib.Path(args.deck_fixtures).resolve()], 'sync-test.log')

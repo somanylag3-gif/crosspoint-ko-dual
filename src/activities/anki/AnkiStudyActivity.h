@@ -35,6 +35,7 @@ class AnkiStudyActivity final : public Activity {
   bool remoteSavePending = false;
   bool startLink();
   bool pollLink();
+  bool journalSyncDone() const;
   void publishCard();
   void studyAction(MappedInputManager::Button action);
   struct Line {

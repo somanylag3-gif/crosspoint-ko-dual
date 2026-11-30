@@ -42,9 +42,34 @@ before the peer confirms leaves the local SD record but does not guarantee a pee
 Back can leave while waiting, retaining only the leader's local SD record. If the leader
 restarts, re-enter study on both devices; the right stops on a changed leader session token
 instead of confusing reset packet counters with old confirmations.
-Independent-device reconciliation and durable outbox recovery require the journal phase
-below. Daily new-card counters remain local; the remote card state is replicated, not the
+Daily new-card counters remain local; the remote card state is replicated, not the
 daily counter file. End-link notification is best effort. This is not AnkiWeb sync.
+
+### Journal exchange (protocol 9, implemented 2026-11-30)
+
+Merging progress studied separately. Every evaluation a unit saves on its own (Single, or as
+Dual left) is appended to `/Anki/sync/journal.bin` (160-byte entries: unit id, per-unit seq,
+deck fingerprint, profile, day, rating, card state before and after, CRC32). Unit ids live in
+`/Anki/sync/device.bin`, per-peer marks in `/Anki/sync/peers/<id>.bin` (received = the
+peer's entries applied here, sent = this unit's entries the peer holds; two CRC slots).
+Hello carries the unit id. When Dual left links, it runs `anki::JournalSync` on the date
+screen and starts study only when it is Done:
+1. Pull: `JournalReq`/`JournalData`/`JournalEnd` fetch the right unit's entries after the
+   mark, a window of 4, re-asked on loss. `mergeRemote()` per entry: Skipped (already held),
+   Adopted (this unit still had the entry's start: its result is taken bit for bit), Merged
+   (both studied the card: the rating is applied on top, on the later day; approximate).
+   Merged results go to the right unit as storage-confirmed `AnkiCommit`s.
+2. Push: the current state of every card in the left journal after the sent mark.
+3. Marks: an `ANKI_COMMIT_MARKS` commit stores the right unit's marks, then the left saves its own.
+Each `AnkiCommit` also names the left journal entry it carries (`journalSeq`); the right unit
+advances its received mark with it, so dual-study entries are never pulled back and counted
+twice after a role swap. Entries for a deck one SD card lacks are skipped, not fatal.
+Limits: the pull position is saved every window, so a power cut can repeat up to 4 entries
+(a repeated Merged entry counts its rating twice); journals are never pruned.
+Host check `sync-test` covers separate study, exact adoption, a conflict merge, marks, an
+immediate repeat, a role swap, a lossy cable, dual-study marks and a missing deck. The X4
+showed no regression in Single study or the Right waiting screen (58,428 B free, largest
+block 55,284 B); an actual two-device sync is untested.
 
 Hardware checks (before publication): back up progress; use `sample-ja`. Verify reveal
 privacy, two-press evaluations from each device and SD equality; remove/reinsert the

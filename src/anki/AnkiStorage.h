@@ -86,13 +86,14 @@ class AnkiStorage {
   bool readJournal(uint32_t seq, JournalEntry& entry);  // seq is 1-based
   // Appends one of this unit's own evaluations; needs syncIdentity() first.
   bool appendJournal(int deck, bool combined, int32_t day, Rating rating, const ReviewState& before,
-                     const ReviewState& after);
+                     const ReviewState& after, uint32_t* seq = nullptr);
   // What has been exchanged with the unit `peerId`: `received` = its journal entries applied here,
   // `sent` = this unit's entries whose results it has stored. Both 0 when the units never synced.
   bool loadPeer(uint32_t peerId, uint32_t& received, uint32_t& sent);
   bool savePeer(uint32_t peerId, uint32_t received, uint32_t sent);
-  // Applies another unit's journal entry to this unit's progress (mergeRemote) and stores the result. False on an SD
-  // or lookup failure; `result` says what happened, `stored` holds the card's state afterwards.
+  // Applies another unit's journal entry to this unit's progress (mergeRemote) and stores the result. False only on an
+  // SD failure (retry later). `result` says what happened: Rejected also covers a deck this SD card does not hold.
+  // `stored` holds the card's state afterwards (Adopted/Merged/Skipped).
   bool applyRemote(const JournalEntry& entry, MergeResult& result, ReviewState& stored);
 
  private:
