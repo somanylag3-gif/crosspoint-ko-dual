@@ -290,8 +290,138 @@ int main(int argc, char** argv) {
     assert(later.newCardsToday() == 25 && later.newCardAllowed());
     later.newCardsPerDay = 20;
     assert(!later.newCardAllowed());
+    // Counting across several days: the stored slot must stay valid (sequence == reviews) after each day change.
+    for (int32_t day = 503; day <= 506; ++day) {
+      assert(later.beginDay(deck, false, Language::Japanese, day) && later.newCardsToday() == 0);
+      for (int i = 0; i < 3; ++i) assert(later.countNewCard(day));
+      assert(later.newCardsToday() == 3);
+      AnkiStorage reopened;
+      assert(reopened.initialize() && reopened.discover());
+      assert(reopened.beginDay(deck, false, Language::Japanese, day) && reopened.newCardsToday() == 3);
+    }
     std::filesystem::remove(counter);
     storage.newCardsPerDay = AnkiStorage::NEW_CARDS_UNLIMITED;
+  }
+  // Review journal and merging another unit's entries (CrossPoint KO Dual).
+  {
+    AnkiStorage unit;
+    assert(unit.initialize() && unit.discover());
+    // The unit id is created once and kept; a damaged id file is an error.
+    assert(unit.syncIdentity(0xA11CE) && unit.deviceId() == 0xA11CE);
+    AnkiStorage again;
+    assert(again.initialize() && again.discover() && again.syncIdentity(0x0BB) && again.deviceId() == 0xA11CE);
+    uint32_t count = 99;
+    assert(unit.journalCount(count) && count == 0);
+    // Append this unit's evaluations of a fresh card.
+    const int deck = 0;
+    CardRef card;
+    assert(unit.findCard(unit.decks[deck].fingerprint, 0, card) == false);  // id 0 never exists
+    unit.resetSession(11u);
+    assert(unit.refill(deck, false, Language::Japanese, 600));
+    // Cards this unit has never studied (earlier checks left progress on some cards of this deck).
+    auto nextFresh = [&](CardRef& out) {
+      ReviewState probe;
+      while (unit.next(out, clockMs))
+        if (unit.load(unit.decks[out.deck].id, false, out.id, probe) == LoadResult::Missing) return true;
+      return false;
+    };
+    assert(nextFresh(card));
+    ReviewState s0, s1, s2;
+    assert(unit.load(unit.decks[deck].id, false, card.id, s0) == LoadResult::Missing);
+    assert(schedule(s0, 600, Rating::Good, s1) && unit.commit(unit.decks[deck].id, false, s0, s1));
+    assert(unit.appendJournal(deck, false, 600, Rating::Good, s0, s1));
+    assert(schedule(s1, 603, Rating::Again, s2) && unit.commit(unit.decks[deck].id, false, s1, s2));
+    assert(unit.appendJournal(deck, false, 603, Rating::Again, s1, s2));
+    assert(!unit.appendJournal(deck, false, 603, Rating::Again, s0, s2));  // after is not before plus one
+    assert(unit.journalCount(count) && count == 2);
+    JournalEntry read;
+    assert(unit.readJournal(2, read) && read.deviceId == 0xA11CE && read.seq == 2 && read.rating == Rating::Again &&
+           read.after.cardId == card.id && read.fingerprint == unit.decks[deck].fingerprint);
+    assert(!unit.readJournal(3, read) && !unit.readJournal(0, read));
+    // A power cut while appending leaves a torn last entry: not counted, and the next append writes over it.
+    const auto journal = testSdRoot / "Anki/sync/journal.bin";
+    std::filesystem::resize_file(journal, 2 * JOURNAL_ENTRY_BYTES + 40);
+    assert(unit.journalCount(count) && count == 2);
+    {
+      std::fstream f(journal, std::ios::in | std::ios::out | std::ios::binary);
+      f.seekp(JOURNAL_ENTRY_BYTES + 30);
+      f.put('\x55');  // damage the second entry in place: torn inside a full-size record
+    }
+    std::filesystem::resize_file(journal, 2 * JOURNAL_ENTRY_BYTES);
+    assert(unit.journalCount(count) && count == 1);
+    assert(unit.appendJournal(deck, false, 603, Rating::Again, s1, s2));
+    assert(unit.journalCount(count) && count == 2 && unit.readJournal(2, read) && read.seq == 2);
+
+    // Peer marks: none before the first sync, kept across reopen, torn write keeps the previous ones.
+    uint32_t received = 1, sent = 1;
+    assert(unit.loadPeer(0xB0B, received, sent) && received == 0 && sent == 0);
+    assert(unit.savePeer(0xB0B, 5, 2) && unit.loadPeer(0xB0B, received, sent) && received == 5 && sent == 2);
+    assert(unit.savePeer(0xB0B, 9, 2) && unit.loadPeer(0xB0B, received, sent) && received == 9 && sent == 2);
+    const auto peer = testSdRoot / "Anki/sync/peers/00000b0b.bin";
+    {
+      std::fstream f(peer, std::ios::in | std::ios::out | std::ios::binary);
+      f.seekp(8);  // slot 0 holds version 2 (received 9): damage its received field
+      f.put('\x55');
+    }
+    assert(unit.loadPeer(0xB0B, received, sent) && received == 5 && sent == 2);
+
+    // Applying another unit's entries. Adopted: this unit still has the state the remote started from.
+    ReviewState fresh, r1, r2, mine;
+    CardRef other;
+    assert(nextFresh(other) && other.id != card.id);
+    assert(unit.load(unit.decks[other.deck].id, false, other.id, fresh) == LoadResult::Missing);
+    assert(schedule(fresh, 600, Rating::Good, r1));
+    assert(schedule(r1, 604, Rating::Good, r2));
+    JournalEntry remote;
+    remote.deviceId = 0xB0B;
+    remote.fingerprint = unit.decks[other.deck].fingerprint;
+    remote.seq = 1;
+    remote.day = 600;
+    remote.rating = Rating::Good;
+    remote.before = fresh;
+    remote.after = r1;
+    MergeResult result;
+    ReviewState stored;
+    assert(unit.applyRemote(remote, result, stored) && result == MergeResult::Adopted && stored.sequence == 1);
+    assert(unit.applyRemote(remote, result, stored) && result == MergeResult::Skipped);  // a repeat changes nothing
+    remote.seq = 2;
+    remote.day = 604;
+    remote.before = r1;
+    remote.after = r2;
+    assert(unit.applyRemote(remote, result, stored) && result == MergeResult::Adopted);
+    ReviewState onDisk;
+    assert(unit.load(unit.decks[other.deck].id, false, other.id, onDisk) == LoadResult::Valid);
+    uint8_t x[STATE_BYTES], y[STATE_BYTES];
+    encodeState(onDisk, x);
+    encodeState(r2, y);
+    assert(!std::memcmp(x, y, STATE_BYTES));  // bit for bit the other unit's result
+    // Merged: this unit had studied `card` on its own (s2, day 603); the remote's Good from day 605 goes on top.
+    ReviewState remoteAfter;
+    assert(schedule(s1, 605, Rating::Good, remoteAfter));
+    remote.seq = 3;
+    remote.fingerprint = unit.decks[deck].fingerprint;
+    remote.day = 605;
+    remote.before = s1;
+    remote.after = remoteAfter;
+    assert(unit.applyRemote(remote, result, stored) && result == MergeResult::Merged);
+    assert(unit.load(unit.decks[deck].id, false, card.id, mine) == LoadResult::Valid);
+    assert(mine.reviews == 3 && mine.sequence == 3 && mine.lastDay == 605 && !mine.pendingAgain);
+    // Different profile: the combined copy of the same card is independent of the single-deck one.
+    remote.combined = true;
+    remote.before = fresh;
+    remote.before.cardId = card.id;
+    assert(schedule(remote.before, 605, Rating::Again, remote.after));
+    assert(unit.applyRemote(remote, result, stored) && result == MergeResult::Adopted);
+    assert(unit.load(unit.decks[deck].id, true, card.id, mine) == LoadResult::Valid && mine.reviews == 1);
+    // A card this unit does not have (unknown deck) cannot be applied.
+    remote.fingerprint ^= 0x5A5A5A5A;
+    assert(!unit.applyRemote(remote, result, stored));
+    // Leave no later-dated progress behind for the checks that follow (they study on earlier days).
+    const auto progress = testSdRoot / "Anki/progress";
+    std::filesystem::remove(progress / "individual" / unit.decks[deck].id / (std::to_string(card.id) + ".bin"));
+    std::filesystem::remove(progress / "individual" / unit.decks[other.deck].id / (std::to_string(other.id) + ".bin"));
+    std::filesystem::remove(progress / "combined" / unit.decks[deck].id / (std::to_string(card.id) + ".bin"));
+    std::filesystem::remove_all(testSdRoot / "Anki/sync");
   }
   const auto firstDeck = testSdRoot / "Anki/decks" / storage.decks[0].folder;
   std::filesystem::copy(firstDeck, testSdRoot / "Anki/decks/extra", std::filesystem::copy_options::recursive);

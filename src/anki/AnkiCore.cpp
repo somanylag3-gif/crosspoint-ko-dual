@@ -218,4 +218,90 @@ bool decodeState(const uint8_t* b, uint64_t cardId, ReviewState& s) {
          s.difficulty <= 10 && s.reviews > 0 && s.sequence == s.reviews && s.lapses <= s.reviews && s.lastDay >= 0 &&
          s.lastDay <= 73048 && s.dueDay > s.lastDay && s.dueDay - s.lastDay <= 36500;
 }
+
+// Journal entry, 160 bytes, little endian:
+//   0 "X4JL" | 4 deviceId | 8 seq | 12 deck fingerprint | 16 day | 20 rating | 21 flags (1 = combined) | 22..23 zero
+//   24 state before (64) | 88 state after (64) | 152 crc32 of bytes 0..151 | 156..159 zero
+// A card studied for the first time has no stored state before: those 64 bytes are zero apart from the card id.
+namespace {
+constexpr size_t JOURNAL_BEFORE = 24;
+constexpr size_t JOURNAL_AFTER = 88;
+constexpr size_t JOURNAL_CRC = 152;
+
+void encodeBefore(const ReviewState& s, uint8_t* out) {
+  if (s.reviews) {
+    encodeState(s, out);
+    return;
+  }
+  std::memset(out, 0, STATE_BYTES);
+  write64(out + 8, s.cardId);
+}
+
+bool decodeBefore(const uint8_t* b, uint64_t cardId, ReviewState& s) {
+  bool fresh = read64(b + 8) == cardId;
+  for (size_t i = 0; i < STATE_BYTES && fresh; ++i)
+    if ((i < 8 || i >= 16) && b[i]) fresh = false;
+  if (fresh) {
+    s = {};
+    s.cardId = cardId;
+    return true;
+  }
+  return decodeState(b, cardId, s);
+}
+
+bool sameState(const ReviewState& a, const ReviewState& b) {
+  uint8_t x[STATE_BYTES], y[STATE_BYTES];
+  encodeBefore(a, x);
+  encodeBefore(b, y);
+  return !std::memcmp(x, y, STATE_BYTES);
+}
+}  // namespace
+
+void encodeJournal(const JournalEntry& e, uint8_t* out) {
+  std::memset(out, 0, JOURNAL_ENTRY_BYTES);
+  std::memcpy(out, "X4JL", 4);
+  write32(out + 4, e.deviceId);
+  write32(out + 8, e.seq);
+  write32(out + 12, e.fingerprint);
+  write32(out + 16, static_cast<uint32_t>(e.day));
+  out[20] = static_cast<uint8_t>(e.rating);
+  out[21] = e.combined ? 1 : 0;
+  encodeBefore(e.before, out + JOURNAL_BEFORE);
+  encodeState(e.after, out + JOURNAL_AFTER);
+  write32(out + JOURNAL_CRC, crc32(out, JOURNAL_CRC));
+}
+
+bool decodeJournal(const uint8_t* b, JournalEntry& e) {
+  if (std::memcmp(b, "X4JL", 4) || read32(b + JOURNAL_CRC) != crc32(b, JOURNAL_CRC) || b[21] > 1 || b[22] || b[23])
+    return false;
+  for (size_t i = JOURNAL_CRC + 4; i < JOURNAL_ENTRY_BYTES; ++i)
+    if (b[i]) return false;
+  const uint8_t rating = b[20];
+  if (rating != static_cast<uint8_t>(Rating::Again) && rating != static_cast<uint8_t>(Rating::Good)) return false;
+  e.deviceId = read32(b + 4);
+  e.seq = read32(b + 8);
+  e.fingerprint = read32(b + 12);
+  e.day = static_cast<int32_t>(read32(b + 16));
+  e.rating = static_cast<Rating>(rating);
+  e.combined = b[21] != 0;
+  const uint64_t cardId = read64(b + JOURNAL_AFTER + 8);
+  if (!cardId || !e.seq || !decodeState(b + JOURNAL_AFTER, cardId, e.after) ||
+      !decodeBefore(b + JOURNAL_BEFORE, cardId, e.before))
+    return false;
+  // The after state must be the before state plus exactly this one evaluation.
+  return e.after.sequence == e.before.sequence + 1 && e.after.lastDay == e.day;
+}
+
+MergeResult mergeRemote(const ReviewState& local, const JournalEntry& e, ReviewState& out) {
+  if (local.cardId != e.after.cardId) return MergeResult::Rejected;
+  if (sameState(local, e.after)) return MergeResult::Skipped;
+  if (sameState(local, e.before)) {
+    out = e.after;
+    return MergeResult::Adopted;
+  }
+  // Both units studied the card since they last agreed. Apply the other unit's rating on top of this unit's history,
+  // on its own day or, if this unit has already studied the card on a later day, as a same-day review of that day.
+  const int32_t day = std::max(e.day, local.reviews ? local.lastDay : e.day);
+  return schedule(local, day, e.rating, out) ? MergeResult::Merged : MergeResult::Rejected;
+}
 }  // namespace anki

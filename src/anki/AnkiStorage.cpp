@@ -390,7 +390,7 @@ bool AnkiStorage::beginDay(int selectedDeck, bool combined, Language language, i
     return false;
   }
   if (loaded == LoadResult::Valid && daily.lastDay > today) return false;  // a later day was already counted
-  if (loaded == LoadResult::Valid && daily.lastDay == today) newToday = daily.reviews;
+  if (loaded == LoadResult::Valid && daily.lastDay == today) newToday = daily.lapses;
   return true;
 }
 
@@ -401,14 +401,213 @@ bool AnkiStorage::countNewCard(int32_t today) {
   after.stability = after.difficulty = 1;
   after.lastDay = today;
   after.dueDay = today + 1;
-  after.reviews = (daily.sequence != 0 && daily.lastDay == today) ? daily.reviews + 1 : 1;
+  // The progress-slot format requires sequence == reviews and lapses <= reviews: reviews counts every new card ever
+  // recorded here (it only grows) and lapses holds the count for lastDay, which can never exceed it.
+  after.lapses = (daily.sequence != 0 && daily.lastDay == today) ? daily.lapses + 1 : 1;
   ++after.sequence;
+  after.reviews = after.sequence;
   char folder[160];
   std::snprintf(folder, sizeof(folder), "%s", dailyPath);
   if (char* slash = std::strrchr(folder, '/')) *slash = 0;
   if (!Storage.ensureDirectoryExists(folder) || !commitPath(dailyPath, daily, after)) return false;
   daily = after;
-  newToday = after.reviews;
+  newToday = after.lapses;
+  return true;
+}
+
+// --- CrossPoint KO Dual: review journal ---------------------------------------------------------------------------
+namespace {
+constexpr const char* SYNC_DIR = "/Anki/sync";
+constexpr const char* DEVICE_PATH = "/Anki/sync/device.bin";
+constexpr const char* JOURNAL_PATH = "/Anki/sync/journal.bin";
+constexpr size_t DEVICE_BYTES = 16;     // "X4DEV1\0\0" | id | crc32 of bytes 0..11
+constexpr size_t PEER_SLOT_BYTES = 24;  // "X4PR" | version | received | sent | 0 | crc32 of bytes 0..19
+
+bool decodeDevice(const uint8_t* b, uint32_t& id) {
+  if (std::memcmp(b, "X4DEV1\0\0", 8) || read32(b + 12) != crc32(b, 12)) return false;
+  id = read32(b + 8);
+  return id != 0;
+}
+
+bool decodePeerSlot(const uint8_t* b, uint32_t& version, uint32_t& received, uint32_t& sent) {
+  if (std::memcmp(b, "X4PR", 4) || read32(b + 16) || read32(b + 20) != crc32(b, 20)) return false;
+  version = read32(b + 4);
+  received = read32(b + 8);
+  sent = read32(b + 12);
+  return version != 0;
+}
+
+void peerPath(char* out, size_t size, uint32_t peerId) {
+  std::snprintf(out, size, "/Anki/sync/peers/%08lx.bin", static_cast<unsigned long>(peerId));
+}
+}  // namespace
+
+bool AnkiStorage::syncIdentity(uint32_t freshId) {
+  unitId = 0;
+  uint8_t bytes[DEVICE_BYTES];
+  if (Storage.exists(DEVICE_PATH)) {
+    auto file = Storage.open(DEVICE_PATH);
+    if (!file || file.size() != DEVICE_BYTES || file.read(bytes, DEVICE_BYTES) != DEVICE_BYTES ||
+        !decodeDevice(bytes, unitId)) {
+      LOG_ERR("ANKI", "Unit id unreadable: %s", DEVICE_PATH);
+      unitId = 0;
+      return false;
+    }
+    return true;
+  }
+  if (!freshId || !Storage.ensureDirectoryExists(SYNC_DIR)) return false;
+  std::memcpy(bytes, "X4DEV1\0\0", 8);
+  write32(bytes + 8, freshId);
+  write32(bytes + 12, crc32(bytes, 12));
+  // Published through a staging file, so a torn first write never leaves a damaged id behind.
+  static constexpr const char* STAGING = "/Anki/sync/device.bin.new";
+  {
+    auto file = Storage.open(STAGING, O_RDWR | O_CREAT);
+    if (!file || file.write(bytes, DEVICE_BYTES) != DEVICE_BYTES) return false;
+    file.flush();
+    if (!file.close()) return false;
+  }
+  uint8_t check[DEVICE_BYTES];
+  uint32_t id = 0;
+  {
+    auto file = Storage.open(STAGING);
+    if (!file || file.read(check, DEVICE_BYTES) != DEVICE_BYTES || !decodeDevice(check, id) || id != freshId)
+      return false;
+  }
+  if (!Storage.rename(STAGING, DEVICE_PATH)) return false;
+  unitId = freshId;
+  return true;
+}
+
+bool AnkiStorage::journalEntryAt(HalFile& file, uint32_t index, JournalEntry& entry) {
+  uint8_t bytes[JOURNAL_ENTRY_BYTES];
+  return file.seek(size_t(index) * JOURNAL_ENTRY_BYTES) &&
+         file.read(bytes, JOURNAL_ENTRY_BYTES) == static_cast<int>(JOURNAL_ENTRY_BYTES) &&
+         decodeJournal(bytes, entry) && entry.seq == index + 1;
+}
+
+bool AnkiStorage::journalCount(uint32_t& count) {
+  count = 0;
+  if (!Storage.exists(JOURNAL_PATH)) return true;
+  auto file = Storage.open(JOURNAL_PATH);
+  if (!file) return false;
+  uint32_t n = static_cast<uint32_t>(file.size() / JOURNAL_ENTRY_BYTES);
+  JournalEntry last;
+  // Only the newest entry can be torn by a power cut while appending; it is written again by the next append.
+  if (n && !journalEntryAt(file, n - 1, last)) --n;
+  count = n;
+  return true;
+}
+
+bool AnkiStorage::readJournal(uint32_t seq, JournalEntry& entry) {
+  if (!seq) return false;
+  auto file = Storage.open(JOURNAL_PATH);
+  return file && journalEntryAt(file, seq - 1, entry);
+}
+
+bool AnkiStorage::appendJournal(int deck, bool combined, int32_t day, Rating rating, const ReviewState& before,
+                                const ReviewState& after) {
+  uint32_t count;
+  if (!unitId || deck < 0 || static_cast<size_t>(deck) >= deckCount || !journalCount(count) ||
+      !Storage.ensureDirectoryExists(SYNC_DIR))
+    return false;
+  JournalEntry entry;
+  entry.deviceId = unitId;
+  entry.seq = count + 1;
+  entry.fingerprint = decks[deck].fingerprint;
+  entry.combined = combined;
+  entry.day = day;
+  entry.rating = rating;
+  entry.before = before;
+  entry.after = after;
+  uint8_t bytes[JOURNAL_ENTRY_BYTES];
+  encodeJournal(entry, bytes);
+  JournalEntry check;
+  if (!decodeJournal(bytes, check)) return false;  // e.g. after is not before plus one evaluation
+  {
+    auto file = Storage.open(JOURNAL_PATH, O_RDWR | O_CREAT);
+    if (!file || !file.seek(size_t(count) * JOURNAL_ENTRY_BYTES) ||
+        file.write(bytes, JOURNAL_ENTRY_BYTES) != JOURNAL_ENTRY_BYTES)
+      return false;
+    file.flush();
+    if (!file.close()) return false;
+  }
+  auto file = Storage.open(JOURNAL_PATH);
+  return file && journalEntryAt(file, count, check) && check.after.sequence == after.sequence;
+}
+
+bool AnkiStorage::loadPeer(uint32_t peerId, uint32_t& received, uint32_t& sent) {
+  received = sent = 0;
+  char path[64];
+  peerPath(path, sizeof(path), peerId);
+  if (!Storage.exists(path)) return true;
+  auto file = Storage.open(path);
+  if (!file || file.size() > 2 * PEER_SLOT_BYTES) return false;
+  uint32_t best = 0;
+  for (int slot = 0; slot < 2; ++slot) {
+    uint8_t b[PEER_SLOT_BYTES];
+    uint32_t version, r, s;
+    if (file.seek(slot * PEER_SLOT_BYTES) && file.read(b, PEER_SLOT_BYTES) == static_cast<int>(PEER_SLOT_BYTES) &&
+        decodePeerSlot(b, version, r, s) && version > best) {
+      best = version;
+      received = r;
+      sent = s;
+    }
+  }
+  return best != 0;  // a file with no valid slot is an error, never "never synced"
+}
+
+bool AnkiStorage::savePeer(uint32_t peerId, uint32_t received, uint32_t sent) {
+  char path[64];
+  peerPath(path, sizeof(path), peerId);
+  uint32_t version = 0;
+  if (Storage.exists(path)) {
+    auto file = Storage.open(path);
+    if (!file) return false;
+    for (int slot = 0; slot < 2; ++slot) {
+      uint8_t b[PEER_SLOT_BYTES];
+      uint32_t v, r, s;
+      if (file.seek(slot * PEER_SLOT_BYTES) && file.read(b, PEER_SLOT_BYTES) == static_cast<int>(PEER_SLOT_BYTES) &&
+          decodePeerSlot(b, v, r, s) && v > version)
+        version = v;
+    }
+  }
+  ++version;
+  uint8_t b[PEER_SLOT_BYTES]{};
+  std::memcpy(b, "X4PR", 4);
+  write32(b + 4, version);
+  write32(b + 8, received);
+  write32(b + 12, sent);
+  write32(b + 20, crc32(b, 20));
+  if (!Storage.ensureDirectoryExists("/Anki/sync/peers")) return false;
+  {
+    // The slot not holding the newest version is overwritten, so a torn write keeps the previous marks.
+    auto file = Storage.open(path, O_RDWR | O_CREAT);
+    if (!file || !file.seek((version % 2) * PEER_SLOT_BYTES) || file.write(b, PEER_SLOT_BYTES) != PEER_SLOT_BYTES)
+      return false;
+    file.flush();
+    if (!file.close()) return false;
+  }
+  uint32_t r, s;
+  return loadPeer(peerId, r, s) && r == received && s == sent;
+}
+
+bool AnkiStorage::applyRemote(const JournalEntry& entry, MergeResult& result, ReviewState& stored) {
+  result = MergeResult::Rejected;
+  CardRef ref;
+  if (!findCard(entry.fingerprint, entry.after.cardId, ref)) return false;
+  const char* deck = decks[ref.deck].id;
+  ReviewState local;
+  if (load(deck, entry.combined, entry.after.cardId, local) == LoadResult::Error) return false;
+  ReviewState merged;
+  result = mergeRemote(local, entry, merged);
+  if (result == MergeResult::Rejected) return false;
+  if (result == MergeResult::Skipped) {
+    stored = local;
+    return true;
+  }
+  if (!commitRemote(deck, entry.combined, merged)) return false;
+  stored = merged;
   return true;
 }
 

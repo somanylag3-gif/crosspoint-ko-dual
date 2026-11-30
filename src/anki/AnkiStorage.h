@@ -77,6 +77,24 @@ class AnkiStorage {
   // Records one more new card for `today` (durably, same two-slot format as the calendar).
   bool countNewCard(int32_t today);
 
+  // --- CrossPoint KO Dual: review journal (see JournalEntry in AnkiCore.h) ---
+  // Loads this SD card's unit id from /Anki/sync/device.bin, creating it with `freshId` (nonzero) the first time.
+  bool syncIdentity(uint32_t freshId);
+  uint32_t deviceId() const { return unitId; }
+  // Entries in /Anki/sync/journal.bin. A torn last entry (power cut while appending) is not counted.
+  bool journalCount(uint32_t& count);
+  bool readJournal(uint32_t seq, JournalEntry& entry);  // seq is 1-based
+  // Appends one of this unit's own evaluations; needs syncIdentity() first.
+  bool appendJournal(int deck, bool combined, int32_t day, Rating rating, const ReviewState& before,
+                     const ReviewState& after);
+  // What has been exchanged with the unit `peerId`: `received` = its journal entries applied here,
+  // `sent` = this unit's entries whose results it has stored. Both 0 when the units never synced.
+  bool loadPeer(uint32_t peerId, uint32_t& received, uint32_t& sent);
+  bool savePeer(uint32_t peerId, uint32_t received, uint32_t sent);
+  // Applies another unit's journal entry to this unit's progress (mergeRemote) and stores the result. False on an SD
+  // or lookup failure; `result` says what happened, `stored` holds the card's state afterwards.
+  bool applyRemote(const JournalEntry& entry, MergeResult& result, ReviewState& stored);
+
  private:
   std::unique_ptr<uint8_t[]> scratch;
   std::unique_ptr<CardRef[]> queue;
@@ -84,8 +102,11 @@ class AnkiStorage {
   size_t cursor = 0;
   uint32_t seed = 0;
   char dailyPath[160]{};
-  ReviewState daily{};  // lastDay = counted day, reviews = new cards that day, sequence = slot version
+  // lastDay = counted day, lapses = new cards that day, reviews = sequence = new cards counted in all (slot version)
+  ReviewState daily{};
   uint32_t newToday = 0;
+  uint32_t unitId = 0;
+  bool journalEntryAt(HalFile& file, uint32_t index, JournalEntry& entry);
   // Cards answered Again and not yet due again, oldest first. A card pushed out when it is full keeps its durable
   // pendingAgain flag, so the next refill serves it again (earlier than the delay).
   static constexpr size_t MAX_DEFERRED = 16;

@@ -142,5 +142,78 @@ int main(int argc, char** argv) {
   assert(!ProgressFilter::fileId("123.bin.new", fileId));
   assert(!ProgressFilter::fileId("1234xbin", fileId));
   assert(!ProgressFilter::fileId("0.bin", fileId));
-  std::puts("PASS: dates, answer transitions, scheduling, state corruption, v1/v2 decoding, region bounds");
+  // --- Review journal and merging (CrossPoint KO Dual) ---
+  {
+    ReviewState fresh;
+    fresh.cardId = 0xABCDEF;
+    ReviewState s1, s2, s3;
+    assert(schedule(fresh, 500, Rating::Good, s1) && s1.cardId == fresh.cardId);
+    assert(schedule(s1, 502, Rating::Again, s2));
+    assert(schedule(s2, 502, Rating::Good, s3));
+    JournalEntry e;
+    e.deviceId = 0x1234;
+    e.seq = 7;
+    e.fingerprint = 0xF00D;
+    e.combined = true;
+    e.day = 500;
+    e.rating = Rating::Good;
+    e.before = fresh;
+    e.after = s1;
+    uint8_t bytes[JOURNAL_ENTRY_BYTES];
+    encodeJournal(e, bytes);
+    JournalEntry back;
+    assert(decodeJournal(bytes, back));
+    assert(back.deviceId == 0x1234 && back.seq == 7 && back.fingerprint == 0xF00D && back.combined && back.day == 500 &&
+           back.rating == Rating::Good && back.before.reviews == 0 && back.before.cardId == fresh.cardId &&
+           back.after.sequence == 1 && back.after.dueDay == s1.dueDay);
+    // Any damaged byte, an after that is not before plus one evaluation, or a stray flag is refused.
+    for (size_t i = 0; i < JOURNAL_ENTRY_BYTES; i += 7) {
+      uint8_t bad[JOURNAL_ENTRY_BYTES];
+      std::memcpy(bad, bytes, sizeof(bad));
+      bad[i] ^= 0x40;
+      assert(!decodeJournal(bad, back));
+    }
+    JournalEntry skip = e;
+    skip.after = s2;  // two evaluations past `before`
+    encodeJournal(skip, bytes);
+    assert(!decodeJournal(bytes, back));
+    // A second entry whose before state is a real stored state round-trips too.
+    JournalEntry e2 = e;
+    e2.seq = 8;
+    e2.day = 502;
+    e2.rating = Rating::Again;
+    e2.before = s1;
+    e2.after = s2;
+    encodeJournal(e2, bytes);
+    assert(decodeJournal(bytes, back) && back.before.sequence == 1 && back.after.pendingAgain);
+
+    ReviewState out;
+    // Adopted: this unit still has the state the entry started from -> the other unit's result, bit for bit.
+    assert(mergeRemote(fresh, e, out) == MergeResult::Adopted);
+    uint8_t x[STATE_BYTES], y[STATE_BYTES];
+    encodeState(out, x);
+    encodeState(s1, y);
+    assert(!std::memcmp(x, y, STATE_BYTES));
+    // Skipped: this unit already holds the entry's result (a repeat after an interrupted sync).
+    assert(mergeRemote(s1, e, out) == MergeResult::Skipped);
+    // Merged: this unit studied the card on its own on a later day; the remote Again is applied on top, as a
+    // same-day review of that later day, and counts once more.
+    ReviewState localOwn;
+    assert(schedule(s1, 503, Rating::Good, localOwn));
+    assert(mergeRemote(localOwn, e2, out) == MergeResult::Merged);
+    assert(out.reviews == localOwn.reviews + 1 && out.sequence == out.reviews && out.lapses == localOwn.lapses + 1 &&
+           out.lastDay == 503 && out.pendingAgain);
+    // Merged on the remote's own (later) day when that is newer than this unit's last review.
+    JournalEntry later = e2;
+    later.day = 510;
+    assert(schedule(s1, 510, Rating::Again, later.after));
+    assert(mergeRemote(localOwn, later, out) == MergeResult::Merged && out.lastDay == 510);
+    // The merged sequence is always above this unit's, so the peer can install it over its own copy.
+    assert(out.sequence > localOwn.sequence);
+    // A different card is refused.
+    ReviewState other = s1;
+    other.cardId = 99;
+    assert(mergeRemote(other, e, out) == MergeResult::Rejected);
+  }
+  std::puts("PASS: dates, answer transitions, scheduling, state corruption, v1/v2 decoding, region bounds, journal");
 }

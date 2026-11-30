@@ -118,6 +118,9 @@ void AnkiStudyActivity::onEnter() {
     return;
   }
   if (result == anki::LoadResult::Valid) anki::formatDate(state.lastDay, date, sizeof(date));
+  // This SD card's unit id for the review journal, created on first use. Without it nothing is journaled (logged);
+  // study itself never depends on the journal.
+  if (!storage.syncIdentity(esp_random() | 1u)) LOG_ERR("ANKI", "Review journal unavailable (unit id)");
   if (mode != Mode::Single) {
     if (!startLink()) {
       fail();
@@ -612,6 +615,10 @@ void AnkiStudyActivity::studyAction(Button action) {
       // so a failed counter write only lets this day go past the limit; it does not block study.
       if (state.reviews == 0 && !storage.countNewCard(today))
         LOG_ERR("ANKI", "Daily new-card counter not saved (%u today)", static_cast<unsigned>(storage.newCardsToday()));
+      // This unit's own evaluation (Single study or the Dual left unit) goes into its review journal, so another
+      // unit can merge it later. Best effort like the counter: the answer is already saved.
+      if (storage.deviceId() && !storage.appendJournal(current.deck, combined, today, rating, state, next))
+        LOG_ERR("ANKI", "Review journal entry not saved");
 #ifdef UNITLINK_ESPNOW
       if (link) {
         unitlink::AnkiCommit commit;

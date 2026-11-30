@@ -46,4 +46,33 @@ uint64_t read64(const uint8_t* bytes);
 void write32(uint8_t* bytes, uint32_t value);
 void write64(uint8_t* bytes, uint64_t value);
 
+// --- CrossPoint KO Dual: review journal for merging separately studied progress -----------------------------------
+// Every evaluation this unit commits on its own (Single study, or as the Dual left unit) is appended to its journal
+// with the card's state just before and just after. When two units link, the left unit applies the other unit's new
+// entries (see docs/ko-dual/anki-dual-design.md). Card progress files and their format are unchanged.
+struct JournalEntry {
+  uint32_t deviceId = 0;     // the unit that made the evaluation (random, chosen once per SD card)
+  uint32_t seq = 0;          // 1, 2, 3... per unit: the entry's position in that unit's journal
+  uint32_t fingerprint = 0;  // of the deck (Deck::fingerprint)
+  bool combined = false;     // the Combined-study profile rather than the single deck
+  int32_t day = 0;
+  Rating rating = Rating::None;
+  ReviewState before;  // its cardId is the card's
+  ReviewState after;
+};
+constexpr size_t JOURNAL_ENTRY_BYTES = 160;
+void encodeJournal(const JournalEntry& entry, uint8_t* out);
+bool decodeJournal(const uint8_t* bytes, JournalEntry& entry);
+
+enum class MergeResult : uint8_t {
+  Skipped,   // this unit already holds the entry's result
+  Adopted,   // this unit was where the entry started: take the other unit's result bit for bit
+  Merged,    // this unit studied the card too: the entry's rating is applied on top (an approximation)
+  Rejected,  // invalid entry or state; nothing to write
+};
+// Decides how a remote journal entry changes this unit's state `local` of the same card (Missing loads as a fresh
+// state with only the cardId set). On Adopted/Merged, `out` is the state to store; its sequence is always above
+// local's, so the peer can install it over its own copy.
+MergeResult mergeRemote(const ReviewState& local, const JournalEntry& entry, ReviewState& out);
+
 }  // namespace anki
