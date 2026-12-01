@@ -322,6 +322,7 @@ void UnitLinkService::watchCase(unsigned long now) {
 unitlink::DisplayState UnitLinkService::currentDisplay() const {
   unitlink::DisplayState d;
   d.night = SETTINGS.screenInverted != 0;
+  d.textAa = SETTINGS.textAntiAliasing != 0;
   d.locked = touchlock::locked();
   if (Frontlight.present()) {
     d.lightOn = Frontlight.isOn();
@@ -349,6 +350,16 @@ void UnitLinkService::applyDisplay(const unitlink::DisplayState& target, uint8_t
     nightApplied = true;
     activityManager.requestUpdate();
     LOG_INF("LINK", "Night mode %s, as on the other unit", target.night ? "on" : "off");
+  }
+  if ((parts & unitlink::DISPLAY_AA) && (SETTINGS.textAntiAliasing != 0) != target.textAa) {
+    {
+      RenderLock lock;  // not in the middle of a page being drawn
+      SETTINGS.textAntiAliasing = target.textAa ? 1 : 0;
+    }
+    SETTINGS.saveToFile();
+    nightApplied = true;  // the reader draws the page again without its stale snapshot
+    activityManager.requestUpdate();
+    LOG_INF("LINK", "Text anti-aliasing %s, as on the other unit", target.textAa ? "on" : "off");
   }
   if ((parts & unitlink::DISPLAY_LIGHT) && Frontlight.present()) {
     Frontlight.setBrightness(target.brightness);

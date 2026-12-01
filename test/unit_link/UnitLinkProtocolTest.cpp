@@ -30,6 +30,7 @@ TEST(UnitLinkProtocolTest, MessagesRoundTrip) {
   h.layoutHash = 0x01020304;
   h.linked = true;
   h.display.night = true;
+  h.display.textAa = false;
   h.display.brightness = 65;
   h.display.warmth = 30;
   h.display.lightOn = true;
@@ -42,6 +43,7 @@ TEST(UnitLinkProtocolTest, MessagesRoundTrip) {
   EXPECT_EQ(g.layoutHash, 0x01020304u);
   EXPECT_TRUE(g.linked);
   EXPECT_TRUE(g.display.night);
+  EXPECT_FALSE(g.display.textAa);
   EXPECT_EQ(g.display.brightness, 65);
   EXPECT_EQ(g.display.warmth, 30);
   EXPECT_TRUE(g.display.lightOn);

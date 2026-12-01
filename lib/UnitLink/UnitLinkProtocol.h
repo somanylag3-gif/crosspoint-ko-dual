@@ -12,7 +12,8 @@ namespace unitlink {
 constexpr uint8_t SOF = 0xA5;
 constexpr size_t MAX_PAYLOAD = 200;  // room for a book path
 constexpr size_t FRAME_OVERHEAD = 5;
-constexpr uint8_t PROTOCOL_VERSION = 11;  // 9: unit id in Hello, Anki journal exchange (24..26); 10/11: Korean layout blob
+constexpr uint8_t PROTOCOL_VERSION = 12;  // 9: unit id in Hello, Anki journal exchange (24..26); 10/11: Korean layout
+                                          // blob; 12: text anti-aliasing in the display state
 
 enum class Type : uint8_t {
   Hello = 1,  // pairing and heartbeat: role, version, book id, layout hash, whether the sender considers itself linked
@@ -48,7 +49,8 @@ enum class Type : uint8_t {
 
 constexpr size_t HELLO_LEN = 24;
 constexpr size_t PAGE_STATE_LEN = 6;
-constexpr size_t LAYOUT_BLOB_LEN = 79;  // 15 one-byte text settings (Korean CrossPoint) and the 64-byte reader font path
+constexpr size_t LAYOUT_BLOB_LEN =
+    79;  // 15 one-byte text settings (Korean CrossPoint) and the 64-byte reader font path
 constexpr size_t LAYOUT_LEN = 2 + LAYOUT_BLOB_LEN;
 constexpr size_t KEY_LEN = 3;           // seq, action
 constexpr size_t CLOSE_LEN = 4;         // book id
@@ -266,27 +268,30 @@ inline uint32_t get32(const uint8_t* p) {
          (static_cast<uint32_t>(p[3]) << 24);
 }
 
-// What the two screens share: night mode and the frontlight. Carried on every Hello; the units follow each other's.
+// What the two screens share: night mode, text anti-aliasing and the frontlight. Carried on every Hello; the units
+// follow each other's.
 struct DisplayState {
   bool night = false;
+  bool textAa = true;  // CrossPoint KO Dual: text anti-aliasing (does not change pagination, only how text looks)
   bool lightOn = false;
   uint8_t brightness = 0;  // 0..100
   uint8_t warmth = 0;      // 0..100
   bool locked = false;     // touch lock (see HalGPIO::setTouchLocked)
   bool operator==(const DisplayState& o) const {
-    return night == o.night && lightOn == o.lightOn && brightness == o.brightness && warmth == o.warmth &&
-           locked == o.locked;
+    return night == o.night && textAa == o.textAa && lightOn == o.lightOn && brightness == o.brightness &&
+           warmth == o.warmth && locked == o.locked;
   }
   bool operator!=(const DisplayState& o) const { return !(*this == o); }
 };
 
 // Which parts of a DisplayState differ. The units follow each other part by part, so a change of one part does not
 // undo a different change made on this unit at the same moment.
-enum DisplayPart : uint8_t { DISPLAY_NIGHT = 1, DISPLAY_LIGHT = 2, DISPLAY_LOCK = 4 };
+enum DisplayPart : uint8_t { DISPLAY_NIGHT = 1, DISPLAY_LIGHT = 2, DISPLAY_LOCK = 4, DISPLAY_AA = 8 };
 
 inline uint8_t displayDiff(const DisplayState& a, const DisplayState& b) {
   uint8_t m = 0;
   if (a.night != b.night) m |= DISPLAY_NIGHT;
+  if (a.textAa != b.textAa) m |= DISPLAY_AA;
   if (a.lightOn != b.lightOn || a.brightness != b.brightness || a.warmth != b.warmth) m |= DISPLAY_LIGHT;
   if (a.locked != b.locked) m |= DISPLAY_LOCK;
   return m;
@@ -310,7 +315,7 @@ inline size_t encodeHello(const Hello& h, uint8_t* out) {
   put32(p + 2, h.bookId);
   put32(p + 6, h.layoutHash);
   p[10] = h.linked ? 1 : 0;
-  p[11] = h.display.night ? 1 : 0;
+  p[11] = static_cast<uint8_t>((h.display.night ? 1 : 0) | (h.display.textAa ? 2 : 0));  // bit 0 night, bit 1 AA
   p[12] = h.display.lightOn ? 1 : 0;
   p[13] = h.display.brightness;
   p[14] = h.display.warmth;
@@ -321,7 +326,7 @@ inline size_t encodeHello(const Hello& h, uint8_t* out) {
 }
 
 inline bool decodeHello(const Frame& f, Hello& h) {
-  if (f.type != Type::Hello || f.len != HELLO_LEN || f.payload[0] > 1 || f.payload[10] > 1 || f.payload[11] > 1 ||
+  if (f.type != Type::Hello || f.len != HELLO_LEN || f.payload[0] > 1 || f.payload[10] > 1 || f.payload[11] > 3 ||
       f.payload[12] > 1 || f.payload[13] > 100 || f.payload[14] > 100 || f.payload[15] > 1) {
     return false;
   }
@@ -330,7 +335,8 @@ inline bool decodeHello(const Frame& f, Hello& h) {
   h.bookId = get32(f.payload + 2);
   h.layoutHash = get32(f.payload + 6);
   h.linked = f.payload[10] != 0;
-  h.display.night = f.payload[11] != 0;
+  h.display.night = (f.payload[11] & 1) != 0;
+  h.display.textAa = (f.payload[11] & 2) != 0;
   h.display.lightOn = f.payload[12] != 0;
   h.display.brightness = f.payload[13];
   h.display.warmth = f.payload[14];
