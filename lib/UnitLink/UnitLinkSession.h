@@ -130,6 +130,12 @@ class Session {
   // left unit's differs: the left unit wins there). The caller applies it and calls setDisplay() with the result.
   void setDisplay(const DisplayState& state, uint32_t nowMs);
   const DisplayState& display() const { return cfg.display; }
+  // The other unit's display state as last heard, if any.
+  bool peerDisplayState(DisplayState& out) const {
+    if (!peerDisplayKnown) return false;
+    out = peerDisplay;
+    return true;
+  }
   // `parts` (DisplayPart bits) says which parts of `out` are news; the others are this unit's own and stay.
   bool takeDisplay(DisplayState& out, uint8_t* parts = nullptr);
 

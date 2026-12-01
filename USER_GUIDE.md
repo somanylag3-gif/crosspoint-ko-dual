@@ -559,6 +559,17 @@ Once any of the options above is set up, press **Confirm** while reading to open
 - With **Sync Behavior** set to **Ask every time**, choose **Apply Remote** to jump to remote progress or **Upload Local** to push current progress.
 - With **Sync Behavior** set to **Smart sync**, CrossPoint auto-resolves simple cases: upload when no remote progress exists, confirm and leave both unchanged when local and remote progress are already synchronized, upload when local progress is further ahead, or apply remote when remote progress is further ahead.
 
+#### 3.6.8 Two-Unit Reading (CrossPoint KO Dual link builds)
+
+Builds made with `-DUNITLINK_ESPNOW=1` (`x4-link`, `x4pro-link`) can pair two units over ESP-NOW and read one book as a two-page spread: the left unit shows page N, the right unit page N+1.
+
+- **Pairing:** on each unit open **Settings -> Network -> Link to second unit** and pick **Left page** on one and **Right page** on the other. The screen closes at once; the link keeps looking for the other unit in the background and starts again after sleep or restart. Opening the same entry again shows the link status (**Close** keeps it, **End link** ends it).
+- **Reading together** starts only once the pair has linked; until then each unit reads on its own. Linked, the left unit turns two pages at a time, and page buttons, chapter or percent jumps and bookmarks on the right unit are sent to the left unit, which moves both.
+- **What the pair shares:** the open book (a unit without the book on its SD card receives a copy), bookmarks (the left unit's file), text settings and the reader font (the font file must exist on both SD cards), night mode and the frontlight. Both units must run the same firmware release.
+- **Ending the link:** **Settings -> Network -> Cancel link** (or **End link** on the status screen). Both units restart.
+- **While linked, Wi-Fi is unavailable:** File Transfer, KOReader sync, OPDS, plugins and OTA updates show a notice until the link is ended. USB Drive is unavailable too.
+- **Touch lock (X4 Pro):** hold both page buttons for two seconds to lock or unlock touch; the lock is kept across sleep. With **Settings -> Controls -> Lock touch when case closes**, a linked pair locks touch (and turns the light off) when the case is closed.
+
 ### 3.7 Sleep Screen
 
 The **Sleep Screen** setting controls what is displayed when the device goes to sleep:

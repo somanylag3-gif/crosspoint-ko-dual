@@ -16,7 +16,8 @@ class UnitLinkService {
  public:
   static UnitLinkService& get();
 
-  bool running() const { return link.active(); }
+  // This service started the radio (Anki dual study may hold it too, through the same driver).
+  bool running() const { return owner && link.active(); }
   unitlink::Role role() const { return session.role(); }
   unitlink::Session& linkSession() { return session; }
 
@@ -70,6 +71,10 @@ class UnitLinkService {
   int signalDbm() const { return link.lastRssi(); }
   // Call once per main loop pass.
   void tick();
+  // CrossPoint KO Dual: the link runs the radio through plain ESP-IDF, which Arduino Wi-Fi cannot share. Every Wi-Fi
+  // feature asks this first: while the link runs it shows why Wi-Fi is unavailable (end the link first) and returns
+  // true, and the caller backs out without touching WiFi.
+  static bool blocksWifi(GfxRenderer& renderer);
   // Ends the link and restarts the unit so USB comes back.
   // tellPeer: the other unit ends its link too.
   void endAndRestart(bool tellPeer = true);
@@ -77,13 +82,16 @@ class UnitLinkService {
   // Both units must derive the same ids from the same files and settings.
   static uint32_t bookIdFor(const std::string& epubPath);
   static uint32_t layoutHashFor(const GfxRenderer& renderer);
+  // The reader's actual text area (the screen less margins and status bar): pages break by it, so the pair compares
+  // it. Called from the render task; 0 x 0 until a book has been laid out.
+  static void setReaderViewport(uint16_t width, uint16_t height);
 
  private:
   UnitLinkService() : session(link) {}
 
   HalLink link;
   void openRequestedBook(const std::string& path);
-  void sendBookmarks();
+  bool sendBookmarks();  // false: the file could not be read (try again later)
   void syncLayout(const GfxRenderer& renderer);
   void applyRemoteLayout(const uint8_t* blob);
   void applyBookmarks(const std::string& json);
@@ -98,6 +106,10 @@ class UnitLinkService {
   bool nightApplied = false;
   unsigned long lastDisplaySendMs = 0;
   unsigned long localDisplayChangeMs = 0;  // last night/light change made on this unit
+  uint8_t localDisplayParts = 0;           // which parts changed here in that window
+  bool displayReconcileDue = false;        // the window closed: settle any part both units changed
+  bool owner = false;                      // this service started the radio
+  unsigned long marksRetryAtMs = 0;        // a bookmark file that could not be read is tried again then
   unsigned long lightSaveDueMs = 0;
   int signalAverage = 0;
   bool caseClosed = false;

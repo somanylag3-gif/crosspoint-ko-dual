@@ -517,7 +517,7 @@ static void deliverSleepPluginEvents(const bool allowNetwork) {
     vars[varCount++] = {"end_percent", endPercent};
   }
   pluginevents::emit(pluginevents::Event::SleepEnter, vars, varCount);
-  if (!allowNetwork) return;
+  if (!allowNetwork || UnitLinkService::get().running()) return;  // the link's radio cannot share Arduino Wi-Fi
   if (WiFi.status() == WL_CONNECTED) {
     pluginevents::drain(&renderer);
     return;

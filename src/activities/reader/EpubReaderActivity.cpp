@@ -1664,7 +1664,10 @@ void EpubReaderActivity::serviceLink() {
     // Night mode flipped to follow the other unit. The overlay snapshot is stale, and a draw requested before this
     // point may have restored it: draw the whole page again now that it is gone (seen on video: one unit stayed
     // inverted for seconds until the next change).
-    discardOverlayPage();
+    {
+      RenderLock lock;  // the render task allocates and copies the same snapshot chunks
+      discardOverlayPage();
+    }
     requestUpdate();
   }
   if (linkFollower() && link.takeBookmarksUpdated()) {
@@ -1959,6 +1962,7 @@ void EpubReaderActivity::renderBook() {
   const uint16_t viewportHeight = renderer.getScreenHeight() - orientedMarginTop - orientedMarginBottom;
   buildViewportWidth = viewportWidth;
   buildViewportHeight = viewportHeight;
+  UnitLinkService::setReaderViewport(viewportWidth, viewportHeight);  // the pair compares the real text area
 
   const ReaderRenderSpec renderSpec = epubRenderSpec(viewportWidth, viewportHeight);
 

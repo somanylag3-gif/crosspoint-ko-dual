@@ -8,6 +8,7 @@
 #include <strings.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include "CrossPointSettings.h"
@@ -20,6 +21,10 @@
 #include "components/UITheme.h"
 #include "util/BookmarkUtil.h"
 #include "util/TouchLock.h"
+
+namespace {
+std::atomic<uint32_t> readerViewport{0};  // width << 16 | height, set by the render task
+}  // namespace
 
 UnitLinkService& UnitLinkService::get() {
   static UnitLinkService instance;
@@ -40,10 +45,17 @@ uint32_t UnitLinkService::bookIdFor(const std::string& epubPath) {
   return id;
 }
 
-// Everything that changes where a page break falls, taken from the same spec the reader builds its section cache from.
+void UnitLinkService::setReaderViewport(const uint16_t width, const uint16_t height) {
+  readerViewport.store((static_cast<uint32_t>(width) << 16) | height);
+}
+
+// Everything that changes where a page break falls, taken from the same spec the reader builds its section cache from,
+// with the reader's actual text area once it is known (margins and the status bar take their share of the screen).
 uint32_t UnitLinkService::layoutHashFor(const GfxRenderer& renderer) {
-  const ReaderRenderSpec spec = SETTINGS.readerRenderSpec(static_cast<uint16_t>(renderer.getScreenWidth()),
-                                                          static_cast<uint16_t>(renderer.getScreenHeight()));
+  const uint32_t viewport = readerViewport.load();
+  const auto width = static_cast<uint16_t>(viewport ? viewport >> 16 : renderer.getScreenWidth());
+  const auto height = static_cast<uint16_t>(viewport ? viewport & 0xFFFF : renderer.getScreenHeight());
+  const ReaderRenderSpec spec = SETTINGS.readerRenderSpec(width, height);
   uint32_t h = unitlink::FNV_OFFSET;
   const auto mix = [&h](const auto& value) { h = unitlink::fnv1a(&value, sizeof(value), h); };
   mix(spec.fontId);
@@ -62,7 +74,20 @@ uint32_t UnitLinkService::layoutHashFor(const GfxRenderer& renderer) {
   mix(spec.paragraphIndent);
   mix(spec.characterWrap);
   mix(SETTINGS.screenMargin);
-  return unitlink::fnv1a(CROSSPOINT_VERSION, strlen(CROSSPOINT_VERSION), h);
+  // Korean CrossPoint reads with the font file named here (fontId is the same for every SD font): its name counts.
+  {
+    const char* slash = strrchr(SETTINGS.customFontPath, '/');
+    const char* name = slash ? slash + 1 : SETTINGS.customFontPath;
+    h = unitlink::fnv1a(name, strlen(name), h);
+  }
+  // The release, not the build label: the X4 and X4 Pro link builds carry different board suffixes
+  // ("-x4link" / "-x4pro-link") but paginate alike, and must link.
+#ifdef KO_DUAL_LAYOUT_VERSION
+  constexpr const char* rules = KO_DUAL_LAYOUT_VERSION;
+#else
+  constexpr const char* rules = CROSSPOINT_VERSION;
+#endif
+  return unitlink::fnv1a(rules, strlen(rules), h);
 }
 
 namespace {
@@ -81,6 +106,7 @@ bool parseMac(const std::string& hex, uint8_t* mac) {
 
 bool UnitLinkService::start(unitlink::Role role, GfxRenderer& renderer, bool remember) {
   if (!link.begin(role)) return false;
+  owner = true;
   gfx = &renderer;
   if (remember && !APP_STATE.linkPeer.empty()) {
     // A pairing started from the Link screen is a new pairing, not the saved one.
@@ -159,12 +185,20 @@ void settingsToBlob(uint8_t* out) {
                             SETTINGS.focusReadingEnabled,
                             SETTINGS.screenMargin,
                             SETTINGS.characterWrap};
-  static_assert(sizeof(fields) + sizeof(SETTINGS.sdFontFamilyName) == unitlink::LAYOUT_BLOB_LEN);
+  static_assert(sizeof(fields) + sizeof(SETTINGS.customFontPath) == unitlink::LAYOUT_BLOB_LEN);
   memcpy(out, fields, sizeof(fields));
-  memcpy(out + sizeof(fields), SETTINGS.sdFontFamilyName, sizeof(SETTINGS.sdFontFamilyName));
+  memcpy(out + sizeof(fields), SETTINGS.customFontPath, sizeof(SETTINGS.customFontPath));
 }
 
 bool blobToSettings(const uint8_t* in) {
+  // The reader font is a file on this unit's SD card: one it does not have cannot be adopted (built-in: empty path).
+  char fontPath[sizeof(SETTINGS.customFontPath)];
+  memcpy(fontPath, in + 15, sizeof(fontPath));
+  fontPath[sizeof(fontPath) - 1] = '\0';
+  if (fontPath[0] != '\0' && !Storage.exists(fontPath)) {
+    LOG_ERR("LINK", "The other unit's reader font is not on this SD card: %s", fontPath);
+    return false;
+  }
   if (in[0] >= CrossPointSettings::FONT_FAMILY_COUNT || in[2] > 1 || in[14] > 1 ||
       in[3] >= CrossPointSettings::LINE_COMPRESSION_COUNT || in[4] >= CrossPointSettings::PARAGRAPH_ALIGNMENT_COUNT ||
       in[11] >= CrossPointSettings::IMAGE_RENDERING_COUNT) {
@@ -185,8 +219,8 @@ bool blobToSettings(const uint8_t* in) {
   SETTINGS.focusReadingEnabled = in[12];
   SETTINGS.screenMargin = in[13];
   SETTINGS.characterWrap = in[14];
-  memcpy(SETTINGS.sdFontFamilyName, in + 15, sizeof(SETTINGS.sdFontFamilyName));
-  SETTINGS.sdFontFamilyName[sizeof(SETTINGS.sdFontFamilyName) - 1] = '\0';
+  memcpy(SETTINGS.customFontPath, in + 15, sizeof(SETTINGS.customFontPath));
+  SETTINGS.customFontPath[sizeof(SETTINGS.customFontPath) - 1] = '\0';
   return true;
 }
 }  // namespace
@@ -205,13 +239,18 @@ void UnitLinkService::syncLayout(const GfxRenderer& renderer) {
 }
 
 void UnitLinkService::applyRemoteLayout(const uint8_t* blob) {
-  if (!blobToSettings(blob)) {
-    LOG_ERR("LINK", "Text settings from the other unit are out of range");
-    return;
+  {
+    // The render task reads these settings and draws with the reader font: swap both while it is not drawing (a font
+    // removed under a page being drawn is a use-after-free).
+    RenderLock lock;
+    if (!blobToSettings(blob)) {
+      LOG_ERR("LINK", "Text settings from the other unit are out of range");
+      return;
+    }
+    if (gfx) reloadCustomReaderFont();  // the font id in the layout hash needs the SD font loaded
   }
   SETTINGS.saveToFile();
   if (gfx) {
-    reloadCustomReaderFont();  // the font id in the layout hash needs the SD font loaded
     announcedLayoutHash = layoutHashFor(*gfx);
     session.setIdentity(currentBookId, announcedLayoutHash, millis());
   }
@@ -302,7 +341,10 @@ void UnitLinkService::applyDisplay(const unitlink::DisplayState& target, uint8_t
   }
   if (parts & unitlink::DISPLAY_LOCK) touchlock::set(target.locked);
   if ((parts & unitlink::DISPLAY_NIGHT) && (SETTINGS.screenInverted != 0) != target.night) {
-    SETTINGS.screenInverted = target.night ? 1 : 0;
+    {
+      RenderLock lock;  // not in the middle of a page being drawn
+      SETTINGS.screenInverted = target.night ? 1 : 0;
+    }
     SETTINGS.saveToFile();
     nightApplied = true;
     activityManager.requestUpdate();
@@ -348,8 +390,14 @@ void UnitLinkService::tick() {
   } else if (now - pendingKeySince >= STATUS_SETTLE_MS) {
     settledKey = key;
   }
-  // Radio: the first unit that links is the partner; from then on only it is heard and answered.
-  if (session.status() == unitlink::Status::Linked && !link.peerLocked()) {
+  // Radio: the first unit that links is the partner; from then on only it is heard and answered. A unit that agrees on
+  // everything but the book (or the text settings) counts too: the book transfer and the settings offer need the
+  // partner locked, and they are what makes such a pair link.
+  const bool partnerFound =
+      session.status() == unitlink::Status::Linked ||
+      (session.status() == unitlink::Status::Incompatible && session.peerBook() != 0 &&
+       (session.incompatibleReasons() & ~(unitlink::INCOMPATIBLE_BOOK | unitlink::INCOMPATIBLE_LAYOUT)) == 0);
+  if (partnerFound && !link.peerLocked()) {
     uint8_t mac[6];
     if (link.lastSender(mac)) {
       link.lockPeer(mac);
@@ -379,7 +427,10 @@ void UnitLinkService::tick() {
   {
     const unitlink::DisplayState local = currentDisplay();
     if (local != session.display()) {
+      if (localDisplayChangeMs == 0 || now - localDisplayChangeMs >= LOCAL_WINS_MS) localDisplayParts = 0;
+      localDisplayParts |= unitlink::displayDiff(local, session.display()) & ~unitlink::DISPLAY_LOCK;
       localDisplayChangeMs = now;
+      displayReconcileDue = true;
       if (now - lastDisplaySendMs >= DISPLAY_SEND_MS) {
         lastDisplaySendMs = now;
         session.setDisplay(local, now);
@@ -389,10 +440,20 @@ void UnitLinkService::tick() {
   unitlink::DisplayState remoteDisplay;
   uint8_t remoteParts = 0;
   if (session.takeDisplay(remoteDisplay, &remoteParts)) {
-    if (localDisplayChangeMs != 0 && now - localDisplayChangeMs < LOCAL_WINS_MS) {
-      remoteParts &= unitlink::DISPLAY_LOCK;  // the case lock is not a user change: it always follows
-    }
+    // Only the parts changed here are held back; the case lock is not a user change and always follows.
+    if (localDisplayChangeMs != 0 && now - localDisplayChangeMs < LOCAL_WINS_MS) remoteParts &= ~localDisplayParts;
     if (remoteParts) applyDisplay(remoteDisplay, remoteParts, now);
+  }
+  // The window has closed. A part both units changed at once may still differ: the left unit's value wins, so the right
+  // unit adopts it (the left unit has already sent it; heartbeats would never offer it again).
+  if (displayReconcileDue && now - localDisplayChangeMs >= LOCAL_WINS_MS) {
+    displayReconcileDue = false;
+    unitlink::DisplayState peer;
+    if (session.role() == unitlink::Role::Right && session.peerDisplayState(peer)) {
+      const uint8_t differ = unitlink::displayDiff(peer, currentDisplay()) & localDisplayParts;
+      if (differ) applyDisplay(peer, differ, now);
+    }
+    localDisplayParts = 0;
   }
   watchCase(now);
   if (lightSaveDueMs != 0 && now >= lightSaveDueMs) {  // not on every step of a slider
@@ -439,9 +500,10 @@ void UnitLinkService::tick() {
       lastPeerFresh = session.peerFreshCount();
       marksDirty = true;
     }
-    if (marksDirty && status == unitlink::Status::Linked && !currentBookPath.empty()) {
-      marksDirty = false;
-      sendBookmarks();
+    if (marksDirty && status == unitlink::Status::Linked && !currentBookPath.empty() &&
+        (marksRetryAtMs == 0 || now >= marksRetryAtMs)) {
+      marksDirty = !sendBookmarks();
+      marksRetryAtMs = marksDirty ? now + 5000 : 0;
     }
   } else if (std::string json; session.takeMarks(json)) {
     applyBookmarks(json);
@@ -478,15 +540,21 @@ bool UnitLinkService::takeBookmarksUpdated() {
 
 // The right unit gets the file as it is on this card; with no file yet it gets an empty list, so bookmarks removed here
 // disappear there too.
-void UnitLinkService::sendBookmarks() {
+bool UnitLinkService::sendBookmarks() {
   static constexpr char EMPTY_LIST[] = "{\"bookmarks\":[]}";
+  const std::string path = BookmarkUtil::getBookmarkPath(currentBookPath);
   std::string json;
-  if (!Storage.readFileToString("LINK", BookmarkUtil::getBookmarkPath(currentBookPath), unitlink::MARKS_MAX_TOTAL,
-                                json)) {
-    json = EMPTY_LIST;
+  if (!Storage.exists(path.c_str())) {
+    json = EMPTY_LIST;  // no file: the right unit's list goes too
+  } else if (!Storage.readFileToString("LINK", path, unitlink::MARKS_MAX_TOTAL, json)) {
+    // Too large, out of memory or an SD error: an empty list would delete the right unit's bookmarks.
+    LOG_ERR("LINK", "Bookmark file not read; the right unit keeps its copy (retry)");
+    return false;
   }
-  if (!session.publishMarks(json, millis()))
+  if (!session.publishMarks(json, millis())) {
     LOG_ERR("LINK", "Bookmark file not sent (%u bytes)", (unsigned)json.size());
+  }
+  return true;
 }
 
 // Written through a temporary file so a cut cable or a power loss cannot leave half a list behind.
@@ -540,7 +608,19 @@ void UnitLinkService::endAndRestart(bool tellPeer) {
   APP_STATE.saveToFile();
   session.stop();
   link.end();
+  owner = false;
   silentRestartToSettings();
+}
+
+bool UnitLinkService::blocksWifi(GfxRenderer& renderer) {
+  if (!get().running()) return false;
+  LOG_INF("LINK", "Wi-Fi refused while the link runs");
+  {
+    RenderLock lock;
+    GUI.drawPopup(renderer, tr(STR_LINK_WIFI_BLOCKED));
+  }
+  delay(2500);
+  return true;
 }
 
 StrId UnitLinkService::statusMessage() const {

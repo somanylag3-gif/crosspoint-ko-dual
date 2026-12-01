@@ -161,10 +161,11 @@ void CrossPointWebServerActivity::onNetworkModeSelected(const NetworkMode mode) 
   }
   LOG_DBG("WEBACT", "Network mode selected: %s", modeName);
 
+  // The link holds the radio (which Arduino Wi-Fi cannot share) and the SD card for book transfers (which USB Drive
+  // hands to the computer): every mode waits until the link has ended.
+  if (UnitLinkService::get().running()) {
 #if FREEINK_CAP_USB_MSC
-  if (mode == NetworkMode::USB_DRIVE) {
-    // The link holds the radio and the SD card for book transfers, and USB Drive hands the card to the computer.
-    if (UnitLinkService::get().running()) {
+    if (mode == NetworkMode::USB_DRIVE) {
       {
         RenderLock lock;
         GUI.drawPopup(renderer, tr(STR_USB_DRIVE_LINKED));
@@ -173,6 +174,14 @@ void CrossPointWebServerActivity::onNetworkModeSelected(const NetworkMode mode) 
       launchModeSelection();
       return;
     }
+#endif
+    UnitLinkService::blocksWifi(renderer);
+    launchModeSelection();
+    return;
+  }
+
+#if FREEINK_CAP_USB_MSC
+  if (mode == NetworkMode::USB_DRIVE) {
     activityManager.goToUsbDrive();
     return;
   }

@@ -17,6 +17,7 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/PluginEvents.h"
+#include "util/UnitLinkService.h"
 
 namespace fui = freeink::ui;
 
@@ -89,6 +90,10 @@ void WifiSelectionActivity::onPromptEvent(const fui::ActionEvent& event, void* u
 
 void WifiSelectionActivity::onEnter() {
   Activity::onEnter();
+  if (UnitLinkService::blocksWifi(renderer)) {  // KOReader sync, OPDS, plugins: back out as if cancelled
+    onComplete(false);
+    return;
+  }
 
   // Load saved WiFi credentials - SD card operations need lock as we use SPI
   // for both

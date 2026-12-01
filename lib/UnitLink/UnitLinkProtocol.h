@@ -12,7 +12,7 @@ namespace unitlink {
 constexpr uint8_t SOF = 0xA5;
 constexpr size_t MAX_PAYLOAD = 200;  // room for a book path
 constexpr size_t FRAME_OVERHEAD = 5;
-constexpr uint8_t PROTOCOL_VERSION = 10;  // 9: unit id in Hello, Anki journal exchange (24..26); 10: Korean layout blob
+constexpr uint8_t PROTOCOL_VERSION = 11;  // 9: unit id in Hello, Anki journal exchange (24..26); 10/11: Korean layout blob
 
 enum class Type : uint8_t {
   Hello = 1,  // pairing and heartbeat: role, version, book id, layout hash, whether the sender considers itself linked
@@ -48,7 +48,7 @@ enum class Type : uint8_t {
 
 constexpr size_t HELLO_LEN = 24;
 constexpr size_t PAGE_STATE_LEN = 6;
-constexpr size_t LAYOUT_BLOB_LEN = 47;  // 15 one-byte text settings (Korean CrossPoint) and a 32-byte SD font name
+constexpr size_t LAYOUT_BLOB_LEN = 79;  // 15 one-byte text settings (Korean CrossPoint) and the 64-byte reader font path
 constexpr size_t LAYOUT_LEN = 2 + LAYOUT_BLOB_LEN;
 constexpr size_t KEY_LEN = 3;           // seq, action
 constexpr size_t CLOSE_LEN = 4;         // book id
