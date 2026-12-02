@@ -82,9 +82,6 @@ class UnitLinkService {
   // Both units must derive the same ids from the same files and settings.
   static uint32_t bookIdFor(const std::string& epubPath);
   static uint32_t layoutHashFor(const GfxRenderer& renderer);
-  // The reader's actual text area (the screen less margins and status bar): pages break by it, so the pair compares
-  // it. Called from the render task; 0 x 0 until a book has been laid out.
-  static void setReaderViewport(uint16_t width, uint16_t height);
 
  private:
   UnitLinkService() : session(link) {}
@@ -103,6 +100,7 @@ class UnitLinkService {
   GfxRenderer* gfx = nullptr;
   uint32_t announcedLayoutHash = 0;
   bool textSettingsApplied = false;
+  unsigned long layoutCheckMs = 0;  // last time the settings were checked for a moved layout hash
   bool nightApplied = false;
   unsigned long lastDisplaySendMs = 0;
   unsigned long localDisplayChangeMs = 0;  // last night/light change made on this unit

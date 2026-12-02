@@ -56,8 +56,6 @@ void LinkActivity::startLink(unitlink::Role chosen) {
   finish();
 }
 
-void LinkActivity::endLink() { UnitLinkService::get().endAndRestart(); }
-
 void LinkActivity::loop() {
   if (state == State::ChooseSide) {
     if (sidePopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
@@ -96,11 +94,11 @@ void LinkActivity::loop() {
   }
 
   // On release, like the Settings list underneath: closing on the press would hand the release to that list, which
-  // would open this screen again.
-  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+  // would open this screen again. Back closes it too and the link goes on: a touch unit draws no button hints, so Back
+  // ending the link took people by surprise. Settings > Network > Cancel link ends it.
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) ||
+      mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     finish();
-  } else if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-    endLink();
   }
 }
 
@@ -154,7 +152,7 @@ void LinkActivity::render(RenderLock&&) {
     }
   }
 
-  const auto labels = mappedInput.mapLabels(tr(STR_LINK_END), tr(STR_LINK_KEEP), "", "");
+  const auto labels = mappedInput.mapLabels(tr(STR_LINK_KEEP), tr(STR_LINK_KEEP), "", "");
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   renderer.displayBuffer();
 }

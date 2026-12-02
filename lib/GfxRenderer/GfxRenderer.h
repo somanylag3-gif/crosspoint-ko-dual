@@ -1,5 +1,6 @@
 #pragma once
 
+#include <BoardConfig.h>
 #include <EpdFontFamily.h>
 #include <HalDisplay.h>
 #include <SdFontFamily.h>
@@ -234,6 +235,8 @@ class GfxRenderer {
   void invertScreen() const;
   void clearScreen(uint8_t color = 0xFF) const;
   void getOrientedViewableTRBL(int* outTop, int* outRight, int* outBottom, int* outLeft) const;
+  // The bezel insets in the panel-native portrait frame (the board's, widened to the pair's in KO Dual link builds).
+  static BoardConfig::ViewableInsets viewableInsets();
 
   // Tiled grayscale strip target. While active, drawPixel() and clearScreen()
   // operate on `scratch` (panelWidthBytes * stripRows bytes, holding physical

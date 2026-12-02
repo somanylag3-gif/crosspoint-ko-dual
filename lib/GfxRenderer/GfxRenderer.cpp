@@ -2385,10 +2385,25 @@ void GfxRenderer::cleanupGrayscaleWithFrameBuffer() const {
   }
 }
 
+BoardConfig::ViewableInsets GfxRenderer::viewableInsets() {
+  BoardConfig::ViewableInsets vi = BoardConfig::ACTIVE.viewableInsets;
+#ifdef KO_DUAL_LAYOUT_VERSION
+  // CrossPoint KO Dual link builds: an X4 and an X4 Pro read as a pair, and pages break by the text area. The X4 Pro's
+  // glass covers 4 px more at each side ({9,7,3,7} against the X4's {9,3,3,3}): both clear the larger of the two, so
+  // the two units lay text out alike.
+  constexpr BoardConfig::ViewableInsets PAIR = {9, 7, 3, 7};
+  vi.top = std::max(vi.top, PAIR.top);
+  vi.right = std::max(vi.right, PAIR.right);
+  vi.bottom = std::max(vi.bottom, PAIR.bottom);
+  vi.left = std::max(vi.left, PAIR.left);
+#endif
+  return vi;
+}
+
 void GfxRenderer::getOrientedViewableTRBL(int* outTop, int* outRight, int* outBottom, int* outLeft) const {
   // Board truth: the bezel insets live in the active profile (panel-native
   // portrait frame); this only rotates them into the current orientation.
-  const BoardConfig::ViewableInsets& vi = BoardConfig::ACTIVE.viewableInsets;
+  const BoardConfig::ViewableInsets vi = viewableInsets();
   switch (orientation) {
     case Portrait:
       *outTop = vi.top;

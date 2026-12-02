@@ -25,7 +25,6 @@ class LinkActivity final : public Activity {
   enum class State : uint8_t { ChooseSide, Running };
 
   void startLink(unitlink::Role chosen);
-  void endLink();
 
   State state = State::ChooseSide;
   unitlink::Role role = unitlink::Role::Left;

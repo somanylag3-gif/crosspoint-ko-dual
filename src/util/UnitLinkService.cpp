@@ -1,5 +1,6 @@
 #include "UnitLinkService.h"
 
+#include <BoardConfig.h>
 #include <GfxRenderer.h>
 #include <HalFrontlight.h>
 #include <HalStorage.h>
@@ -8,7 +9,6 @@
 #include <strings.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstring>
 
 #include "CrossPointSettings.h"
@@ -21,10 +21,6 @@
 #include "components/UITheme.h"
 #include "util/BookmarkUtil.h"
 #include "util/TouchLock.h"
-
-namespace {
-std::atomic<uint32_t> readerViewport{0};  // width << 16 | height, set by the render task
-}  // namespace
 
 UnitLinkService& UnitLinkService::get() {
   static UnitLinkService instance;
@@ -45,17 +41,12 @@ uint32_t UnitLinkService::bookIdFor(const std::string& epubPath) {
   return id;
 }
 
-void UnitLinkService::setReaderViewport(const uint16_t width, const uint16_t height) {
-  readerViewport.store((static_cast<uint32_t>(width) << 16) | height);
-}
-
-// Everything that changes where a page break falls, taken from the same spec the reader builds its section cache from,
-// with the reader's actual text area once it is known (margins and the status bar take their share of the screen).
+// Everything that changes where a page break falls, taken from the same spec the reader builds its section cache from.
+// The text area is the panel less its bezel insets, the margin and the status bar's reserved height, in the reading
+// orientation: all of that is known from the settings and the board, so two units compare it before a book is open
+// too (a viewport measured by the reader would be missing on one unit and stale on the other).
 uint32_t UnitLinkService::layoutHashFor(const GfxRenderer& renderer) {
-  const uint32_t viewport = readerViewport.load();
-  const auto width = static_cast<uint16_t>(viewport ? viewport >> 16 : renderer.getScreenWidth());
-  const auto height = static_cast<uint16_t>(viewport ? viewport & 0xFFFF : renderer.getScreenHeight());
-  const ReaderRenderSpec spec = SETTINGS.readerRenderSpec(width, height);
+  const ReaderRenderSpec spec = SETTINGS.readerRenderSpec(0, 0);
   uint32_t h = unitlink::FNV_OFFSET;
   const auto mix = [&h](const auto& value) { h = unitlink::fnv1a(&value, sizeof(value), h); };
   mix(spec.fontId);
@@ -65,14 +56,33 @@ uint32_t UnitLinkService::layoutHashFor(const GfxRenderer& renderer) {
   mix(spec.characterSpacing);
   mix(spec.wordSpacingPercent);
   mix(spec.paragraphAlignment);
-  mix(spec.viewportWidth);
-  mix(spec.viewportHeight);
   mix(spec.hyphenationEnabled);
   mix(spec.embeddedStyle);
   mix(spec.imageRendering);
   mix(spec.focusReadingEnabled);
   mix(spec.paragraphIndent);
   mix(spec.characterWrap);
+  // The text area. The panel's size whatever the orientation the screen is drawn in at the moment (home is portrait).
+  const int screenW = renderer.getScreenWidth();
+  const int screenH = renderer.getScreenHeight();
+  const auto panelLong = static_cast<uint16_t>(std::max(screenW, screenH));
+  const auto panelShort = static_cast<uint16_t>(std::min(screenW, screenH));
+  mix(panelLong);
+  mix(panelShort);
+  mix(SETTINGS.orientation);
+  const BoardConfig::ViewableInsets insets = GfxRenderer::viewableInsets();
+  mix(insets.top);
+  mix(insets.right);
+  mix(insets.bottom);
+  mix(insets.left);
+  // The status bar's reserved height: whether its text lane shows, the progress bar and the theme's spacing.
+  const auto bar = SETTINGS.statusBarSpec();
+  const uint8_t textLane = bar.textLaneVisible(true) ? 1 : 0;
+  mix(textLane);
+  mix(bar.progressBarHeightPx);
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const int32_t barSpacing[] = {metrics.statusBarVerticalMargin, metrics.progressBarMarginTop};
+  mix(barSpacing);
   mix(SETTINGS.screenMargin);
   // Korean CrossPoint reads with the font file named here (fontId is the same for every SD font): its name counts.
   {
@@ -167,8 +177,12 @@ void UnitLinkService::refreshLayout(const GfxRenderer& renderer) {
   if (running()) syncLayout(renderer);
 }
 
-// The one-byte settings that decide where a page breaks, then the SD font name.
+// The one-byte settings that decide where a page breaks, then the SD font path, then the status bar and the
+// orientation (they decide how much of the screen the text gets).
 namespace {
+constexpr size_t BLOB_FONT_AT = 15;
+constexpr size_t BLOB_AREA_AT = BLOB_FONT_AT + sizeof(CrossPointSettings::customFontPath);
+
 void settingsToBlob(uint8_t* out) {
   const uint8_t fields[] = {SETTINGS.fontFamily,
                             SETTINGS.fontPointSize,
@@ -185,15 +199,25 @@ void settingsToBlob(uint8_t* out) {
                             SETTINGS.focusReadingEnabled,
                             SETTINGS.screenMargin,
                             SETTINGS.characterWrap};
-  static_assert(sizeof(fields) + sizeof(SETTINGS.customFontPath) == unitlink::LAYOUT_BLOB_LEN);
+  const uint8_t area[] = {SETTINGS.statusBarChapterPageCount,
+                          SETTINGS.statusBarBookProgressPercentage,
+                          SETTINGS.statusBarProgressBar,
+                          SETTINGS.statusBarProgressBarThickness,
+                          SETTINGS.statusBarTitle,
+                          SETTINGS.statusBarBattery,
+                          SETTINGS.statusBarClock,
+                          SETTINGS.orientation};
+  static_assert(sizeof(fields) == BLOB_FONT_AT);
+  static_assert(BLOB_AREA_AT + sizeof(area) == unitlink::LAYOUT_BLOB_LEN);
   memcpy(out, fields, sizeof(fields));
-  memcpy(out + sizeof(fields), SETTINGS.customFontPath, sizeof(SETTINGS.customFontPath));
+  memcpy(out + BLOB_FONT_AT, SETTINGS.customFontPath, sizeof(SETTINGS.customFontPath));
+  memcpy(out + BLOB_AREA_AT, area, sizeof(area));
 }
 
 bool blobToSettings(const uint8_t* in) {
   // The reader font is a file on this unit's SD card: one it does not have cannot be adopted (built-in: empty path).
   char fontPath[sizeof(SETTINGS.customFontPath)];
-  memcpy(fontPath, in + 15, sizeof(fontPath));
+  memcpy(fontPath, in + BLOB_FONT_AT, sizeof(fontPath));
   fontPath[sizeof(fontPath) - 1] = '\0';
   if (fontPath[0] != '\0' && !Storage.exists(fontPath)) {
     LOG_ERR("LINK", "The other unit's reader font is not on this SD card: %s", fontPath);
@@ -202,6 +226,13 @@ bool blobToSettings(const uint8_t* in) {
   if (in[0] >= CrossPointSettings::FONT_FAMILY_COUNT || in[2] > 1 || in[14] > 1 ||
       in[3] >= CrossPointSettings::LINE_COMPRESSION_COUNT || in[4] >= CrossPointSettings::PARAGRAPH_ALIGNMENT_COUNT ||
       in[11] >= CrossPointSettings::IMAGE_RENDERING_COUNT) {
+    return false;
+  }
+  const uint8_t* area = in + BLOB_AREA_AT;
+  if (area[0] > 1 || area[1] > 1 || area[2] >= CrossPointSettings::STATUS_BAR_PROGRESS_BAR_COUNT ||
+      area[3] >= CrossPointSettings::STATUS_BAR_PROGRESS_BAR_THICKNESS_COUNT ||
+      area[4] >= CrossPointSettings::STATUS_BAR_TITLE_COUNT || area[5] > 1 ||
+      area[6] >= CrossPointSettings::STATUS_BAR_CLOCK_MODE_COUNT || area[7] >= CrossPointSettings::ORIENTATION_COUNT) {
     return false;
   }
   SETTINGS.fontFamily = in[0];
@@ -219,8 +250,16 @@ bool blobToSettings(const uint8_t* in) {
   SETTINGS.focusReadingEnabled = in[12];
   SETTINGS.screenMargin = in[13];
   SETTINGS.characterWrap = in[14];
-  memcpy(SETTINGS.customFontPath, in + 15, sizeof(SETTINGS.customFontPath));
+  memcpy(SETTINGS.customFontPath, in + BLOB_FONT_AT, sizeof(SETTINGS.customFontPath));
   SETTINGS.customFontPath[sizeof(SETTINGS.customFontPath) - 1] = '\0';
+  SETTINGS.statusBarChapterPageCount = area[0];
+  SETTINGS.statusBarBookProgressPercentage = area[1];
+  SETTINGS.statusBarProgressBar = area[2];
+  SETTINGS.statusBarProgressBarThickness = area[3];
+  SETTINGS.statusBarTitle = area[4];
+  SETTINGS.statusBarBattery = area[5];
+  SETTINGS.statusBarClock = area[6];
+  SETTINGS.orientation = area[7];  // the reader turns the screen when it picks up the change
   return true;
 }
 }  // namespace
@@ -395,6 +434,12 @@ void UnitLinkService::tick() {
   if (!running() || ending) return;
   const unsigned long now = millis();
   session.update(now);
+  // Text settings changed anywhere (Settings, not only the reader menu): a moved layout hash makes the peer check
+  // again, before a book is open too.
+  if (gfx && now - layoutCheckMs >= 1000) {
+    layoutCheckMs = now;
+    syncLayout(*gfx);
+  }
   if (const uint8_t key = statusKey(); key != pendingKey) {
     pendingKey = key;
     pendingKeySince = now;

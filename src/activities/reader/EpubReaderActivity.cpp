@@ -1659,7 +1659,10 @@ void EpubReaderActivity::serviceLink() {
   }
   // A status popup is drawn over the page while the link is not up, so a change means the page must be drawn again.
   if (link.settledStatusKey() != shownLinkKey) requestUpdate();
-  if (link.takeTextSettingsApplied()) applyReaderTextSettings();  // the other unit changed the text settings
+  if (link.takeTextSettingsApplied()) {  // the other unit changed the text settings
+    applyReaderTextSettings();
+    applyOrientation(SETTINGS.orientation);  // and perhaps the orientation (nothing happens when it is unchanged)
+  }
   if (link.takeNightApplied()) {
     // Night mode flipped to follow the other unit. The overlay snapshot is stale, and a draw requested before this
     // point may have restored it: draw the whole page again now that it is gone (seen on video: one unit stayed
@@ -1962,7 +1965,6 @@ void EpubReaderActivity::renderBook() {
   const uint16_t viewportHeight = renderer.getScreenHeight() - orientedMarginTop - orientedMarginBottom;
   buildViewportWidth = viewportWidth;
   buildViewportHeight = viewportHeight;
-  UnitLinkService::setReaderViewport(viewportWidth, viewportHeight);  // the pair compares the real text area
 
   const ReaderRenderSpec renderSpec = epubRenderSpec(viewportWidth, viewportHeight);
 

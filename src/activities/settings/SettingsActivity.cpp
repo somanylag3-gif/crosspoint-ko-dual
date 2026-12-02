@@ -360,7 +360,11 @@ void SettingsActivity::toggleSelectedSetting() {
         startActivityForResult(std::make_unique<ClearCacheActivity>(renderer, mappedInput), resultHandler);
         break;
       case SettingAction::LinkUnit:
-        startActivityForResult(std::make_unique<LinkActivity>(renderer, mappedInput), resultHandler);
+        // The "Cancel link" row appears once the link runs: build the rows again on the way back.
+        startActivityForResult(std::make_unique<LinkActivity>(renderer, mappedInput), [this](const ActivityResult&) {
+          SETTINGS.saveToFile();
+          rebuildSettings();
+        });
         break;
       case SettingAction::EndLink:
         UnitLinkService::get().endAndRestart();
