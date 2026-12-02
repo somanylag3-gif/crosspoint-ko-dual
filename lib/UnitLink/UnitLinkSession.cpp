@@ -49,6 +49,8 @@ void Session::start(const Config& config, uint32_t nowMs) {
   haveAnkiCommitSeq = false;
   ankiCommitAwaitingStorage = false;
   peerUnit = 0;
+  peerDay = 0;
+  peerBoardKind = BOARD_UNKNOWN;
   journalReqReady = false;
   journalInCount = 0;
   journalEndReady = false;
@@ -105,6 +107,8 @@ void Session::sendHello(uint32_t nowMs) {
   h.display = cfg.display;
   h.sessionToken = cfg.sessionToken;
   h.unitId = cfg.unitId;
+  h.clockDay = cfg.clockDay;
+  h.board = cfg.board;
   uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
   sendBytes(buf, encodeHello(h, buf));
   lastHelloTx = nowMs;
@@ -354,12 +358,18 @@ void Session::handleFrame(const Frame& f, uint32_t nowMs) {
       reasons = unitlink::incompatibleReasons(self, peer);
       peerBookId = peer.bookId;
       peerUnit = peer.unitId;
+      peerDay = peer.clockDay;
+      peerBoardKind = peer.board;
       lastRx = nowMs;
       if (reasons) {
         currentStatus = Status::Incompatible;
         return;
       }
-      if (!peer.linked && (!cfg.ankiStorageAck || !havePeerToken || peerToken != peer.sessionToken)) {
+      // A new token means the peer started over, even when its first Hello heard here already says "linked" (it heard
+      // this unit first and linked at once): its counters began again, and old sequence numbers here would make its
+      // positions look stale.
+      const bool peerRestarted = havePeerToken && peer.sessionToken != 0 && peerToken != peer.sessionToken;
+      if (peerRestarted || (!peer.linked && (!cfg.ankiStorageAck || !havePeerToken || peerToken != peer.sessionToken))) {
         peerFresh++;
         haveKeySeq = false;  // a restarted right unit counts its presses from the start again
         haveGotoSeq = false;
@@ -375,11 +385,11 @@ void Session::handleFrame(const Frame& f, uint32_t nowMs) {
       // Answer at once so the peer links without waiting for its next heartbeat.
       if (!wasLinked) sendHello(nowMs);
       // A peer that does not consider itself linked has just started or restarted: send it the position again.
-      if (!peer.linked && haveSent) {
+      if ((!peer.linked || peerRestarted) && haveSent) {
         acked = false;
         sendPageState(nowMs);
       }
-      if (!peer.linked && ankiCardSent) {
+      if ((!peer.linked || peerRestarted) && ankiCardSent) {
         ankiCardAcked_ = false;
         sendAnkiCardFrame(nowMs);
       }
@@ -407,8 +417,27 @@ void Session::handleFrame(const Frame& f, uint32_t nowMs) {
     }
     case Type::End:
       lastRx = nowMs;
-      endRequested = true;
+      // Only a peer this session has linked with can end it. An End heard while still pairing is a leftover from
+      // another session on the same radio (the Anki study's goodbye, repeated as the reading link comes back), and
+      // taking it once the link comes up would end the pairing nobody asked to end.
+      // An End that names its session (4 bytes, the sender's token) is taken only from the session this unit is linked
+      // with, whenever it comes: the reading link and Anki's study each end only themselves.
+      if (f.len >= 4) {
+        if (havePeerToken && get32(f.payload) == peerToken) endRequested = true;
+      } else if (currentStatus == Status::Linked || currentStatus == Status::Lost) {
+        endRequested = true;
+      }
       return;
+    case Type::AnkiOpen: {
+      AnkiOpen open;
+      if (!decodeAnkiOpen(f, open)) return;
+      lastRx = nowMs;
+      if (haveAnkiOpenSeq && open.seq == ankiOpenIn.seq) return;  // a repeat of the request already taken
+      haveAnkiOpenSeq = true;
+      ankiOpenIn = open;
+      ankiOpenReady = true;
+      return;
+    }
     case Type::Sleep:
       lastRx = nowMs;
       sleepRequested = true;
@@ -549,7 +578,9 @@ void Session::handleFrame(const Frame& f, uint32_t nowMs) {
       if (!haveAnkiKeySeq || seqNewer(seq, lastAnkiKeySeq)) {
         haveAnkiKeySeq = true;
         lastAnkiKeySeq = seq;
-        if ((!ankiCardSent || cardSeq == ankiCardSeq) && ankiKeyInCount < ANKI_KEY_QUEUE)
+        const bool thisCard =
+            !ankiCardSent || (!seqNewer(ankiCardBaseSeq, cardSeq) && !seqNewer(cardSeq, ankiCardSeq));
+        if (thisCard && ankiKeyInCount < ANKI_KEY_QUEUE)
           ankiKeyIn[ankiKeyInCount++] = action;
       }
       uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
@@ -732,11 +763,30 @@ void Session::sendSleep() {
 
 void Session::sendEnd() {
   uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
-  sendBytes(buf, encode(Type::End, nullptr, 0, buf));
+  uint8_t token[4];
+  put32(token, cfg.sessionToken);
+  // With this session's token, so a goodbye still in the air never ends another session (see Type::End).
+  sendBytes(buf, cfg.sessionToken ? encode(Type::End, token, sizeof(token), buf) : encode(Type::End, nullptr, 0, buf));
+}
+
+bool Session::sendAnkiOpen(const AnkiOpen& open) {
+  if (currentStatus != Status::Linked) return false;
+  uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+  sendBytes(buf, encodeAnkiOpen(open, buf));
+  return true;
+}
+
+bool Session::takeAnkiOpen(AnkiOpen& open) {
+  if (!ankiOpenReady) return false;
+  ankiOpenReady = false;
+  open = ankiOpenIn;
+  return true;
 }
 
 bool Session::takeEndRequest() {
-  const bool r = endRequested && (currentStatus == Status::Linked || currentStatus == Status::Lost);
+  // Set only by an End from the linked session (its token) or, without a token, while linked: either way it holds even
+  // if the link has since looked incompatible for a moment (the other unit just left a book).
+  const bool r = endRequested && currentStatus != Status::Idle;
   endRequested = false;
   return r;
 }
@@ -757,8 +807,16 @@ void Session::sendAnkiCardFrame(uint32_t nowMs) {
 
 bool Session::publishAnkiCard(const AnkiCard& card, uint32_t nowMs) {
   if (currentStatus == Status::Idle || cfg.role != Role::Left) return false;
+  // The same card again (answer shown, a rating picked): presses the right unit made on an earlier view of this card
+  // still count, so a quick select-then-confirm there is not lost while the new view is on its way. Only another card
+  // makes them stale.
+  const bool sameCard = ankiCardSent && card.deckHash == ankiCardOut.deckHash && card.cardId == ankiCardOut.cardId &&
+                        card.day == ankiCardOut.day;
   ankiCardSeq++;
-  ankiKeyInCount = 0;
+  if (!sameCard) {
+    ankiCardBaseSeq = ankiCardSeq;
+    ankiKeyInCount = 0;
+  }
   ankiCardOut = card;
   ankiCardSent = true;
   ankiCardAcked_ = false;

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #include "ProgressFilter.h"
 
@@ -106,6 +107,19 @@ bool AnkiStorage::inspectDeck(Deck& deck) {
   std::snprintf(deck.title, sizeof(deck.title), "%s", title);
   deck.count = count;
   std::snprintf(path, sizeof(path), "/Anki/decks/%s/cards.idx", deck.folder);
+  // CrossPoint KO Dual: checking both hashes and every record took seconds on each visit to Anki. A deck that passed
+  // once with these hashes and file sizes is taken as it is (reading a card still checks the record it reads).
+  char verifiedKey[200];
+  {
+    auto idxFile = Storage.open(path);
+    char datPath[128];
+    std::snprintf(datPath, sizeof(datPath), "/Anki/decks/%s/cards.dat", deck.folder);
+    auto datFile = Storage.open(datPath);
+    std::snprintf(verifiedKey, sizeof(verifiedKey), "%s %s %s %lu %lu\n", deck.folder, indexHash, contentHash,
+                  static_cast<unsigned long>(idxFile ? idxFile.size() : 0),
+                  static_cast<unsigned long>(datFile ? datFile.size() : 0));
+    if (idxFile && datFile && idxFile.size() == 16 + size_t(count) * 16 && deckVerified(verifiedKey)) return true;
+  }
   if (!hashMatches(path, doc["index_sha256"] | "")) return false;
   auto idx = Storage.open(path);
   if (!idx || idx.size() != 16 + size_t(count) * 16 || idx.read(scratch.get(), 16) != 16 ||
@@ -142,7 +156,32 @@ bool AnkiStorage::inspectDeck(Deck& deck) {
     end += bytes;
     if (i % 32 == 0) delay(1);
   }
-  return dat.size() == end;
+  if (dat.size() != end) return false;
+  rememberVerified(verifiedKey);
+  return true;
+}
+
+namespace {
+constexpr const char* VERIFIED_PATH = "/.crosspoint/anki-verified.txt";
+constexpr size_t VERIFIED_MAX = 4096;
+}  // namespace
+
+bool AnkiStorage::deckVerified(const char* key) {
+  auto file = Storage.open(VERIFIED_PATH);
+  if (!file || file.isDirectory()) return false;
+  const size_t size = std::min(file.size(), VERIFIED_MAX);
+  std::string text(size, '\0');
+  if (file.read(text.data(), size) != static_cast<int>(size)) return false;
+  return text.find(key) != std::string::npos;
+}
+
+void AnkiStorage::rememberVerified(const char* key) {
+  auto file = Storage.open(VERIFIED_PATH, O_RDWR | O_CREAT);
+  if (!file) return;
+  const size_t size = file.size();
+  if (size + std::strlen(key) > VERIFIED_MAX) return;  // full: those decks are checked in full each time
+  if (!file.seek(size)) return;
+  file.write(key, std::strlen(key));
 }
 
 bool AnkiStorage::discover() {
@@ -346,6 +385,18 @@ bool AnkiStorage::installRemote(uint32_t fingerprint, bool combined, const uint8
   CardRef ref;
   const uint64_t id = read64(bytes + 8);
   if (!decodeState(bytes, id, after) || !findCard(fingerprint, id, ref)) return false;
+  // CrossPoint KO Dual: the left unit decides. A record of this unit's own (studied alone, so its sequence may be as
+  // high or higher) gives way to the left unit's: the file is replaced, not stacked on (the higher slot would win).
+  ReviewState current;
+  const auto loaded = load(decks[ref.deck].id, combined, id, current);
+  if (loaded == LoadResult::Error) return false;
+  if (loaded == LoadResult::Valid && current.sequence >= after.sequence) {
+    uint8_t mine[STATE_BYTES], theirs[STATE_BYTES];
+    encodeState(current, mine);
+    encodeState(after, theirs);
+    if (!std::memcmp(mine, theirs, STATE_BYTES)) return true;  // already this record
+    if (!removeRemote(fingerprint, combined, id)) return false;
+  }
   return commitRemote(decks[ref.deck].id, combined, after);
 }
 
@@ -358,6 +409,28 @@ bool AnkiStorage::commitRemote(const char* deck, bool combined, const ReviewStat
   progressPath(path, sizeof(path), deck, combined, after.cardId);
   return commitPath(path, before, after, true);
 }
+bool AnkiStorage::removeRemote(uint32_t fingerprint, bool combined, uint64_t id) {
+  CardRef ref;
+  if (!findCard(fingerprint, id, ref)) return false;
+  char path[128];
+  progressPath(path, sizeof(path), decks[ref.deck].id, combined, id);
+  return !Storage.exists(path) || Storage.remove(path);
+}
+
+bool AnkiStorage::followDate(int32_t day) {
+  ReviewState before;
+  const auto result = calendar(before);
+  if (result == LoadResult::Error) return false;
+  if (result == LoadResult::Valid && day == before.lastDay) return true;
+  ReviewState after = before;
+  after.stability = after.difficulty = 1;
+  after.lastDay = day;
+  after.dueDay = day + 1;
+  ++after.sequence;
+  ++after.reviews;
+  return Storage.ensureDirectoryExists("/Anki/progress") && commitPath("/Anki/progress/calendar.bin", before, after);
+}
+
 LoadResult AnkiStorage::calendar(ReviewState& state) { return loadPath("/Anki/progress/calendar.bin", 0, state); }
 bool AnkiStorage::confirmDate(int32_t day) {
   ReviewState before;
@@ -545,6 +618,7 @@ bool AnkiStorage::loadPeer(uint32_t peerId, uint32_t& received, uint32_t& sent) 
   if (!Storage.exists(path)) return true;
   auto file = Storage.open(path);
   if (!file || file.size() > 2 * PEER_SLOT_BYTES) return false;
+  if (file.size() == 0) return true;  // created by a first save that wrote nothing: never synced
   uint32_t best = 0;
   for (int slot = 0; slot < 2; ++slot) {
     uint8_t b[PEER_SLOT_BYTES];
@@ -585,8 +659,14 @@ bool AnkiStorage::savePeer(uint32_t peerId, uint32_t received, uint32_t sent) {
   {
     // The slot not holding the newest version is overwritten, so a torn write keeps the previous marks.
     auto file = Storage.open(path, O_RDWR | O_CREAT);
-    if (!file || !file.seek((version % 2) * PEER_SLOT_BYTES) || file.write(b, PEER_SLOT_BYTES) != PEER_SLOT_BYTES)
-      return false;
+    if (!file) return false;
+    // Both slots exist before one is written: on the SD card a seek past the end of a new file fails (the first save
+    // used to leave an empty file).
+    const uint8_t zero[PEER_SLOT_BYTES]{};
+    while (file.size() < 2 * PEER_SLOT_BYTES) {
+      if (!file.seek(file.size()) || file.write(zero, PEER_SLOT_BYTES) != PEER_SLOT_BYTES) return false;
+    }
+    if (!file.seek((version % 2) * PEER_SLOT_BYTES) || file.write(b, PEER_SLOT_BYTES) != PEER_SLOT_BYTES) return false;
     file.flush();
     if (!file.close()) return false;
   }

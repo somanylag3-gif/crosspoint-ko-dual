@@ -36,6 +36,8 @@ struct Config {
   bool ankiStorageAck = false;  // right ACKs only after confirmAnkiCommit(), not RAM receipt
   uint32_t sessionToken = 0;
   uint32_t unitId = 0;  // this unit's SD-card unit id (Anki review journal), carried in Hello
+  int32_t clockDay = 0;  // today by this unit's clock (Anki day number), 0 without a clock; carried in Hello
+  uint8_t board = BOARD_UNKNOWN;  // this unit's device (BoardKind), carried in Hello
 };
 
 class Session {
@@ -156,6 +158,10 @@ class Session {
   // nothing confirms it). takeEndRequest() is true once on the receiving side, and only while the link is up.
   void sendEnd();
   bool takeEndRequest();
+  // Either unit: tell the other one to open Anki on this deck (sent once per call; repeat it, nothing confirms it).
+  // takeAnkiOpen() is true once for each new request.
+  bool sendAnkiOpen(const AnkiOpen& open);
+  bool takeAnkiOpen(AnkiOpen& open);
 
   // Either unit: ask the peer to sleep too. takeSleepRequest() is true once on the receiving side.
   void sendSleep();
@@ -189,6 +195,10 @@ class Session {
   // --- Journal exchange (merging progress studied separately) ---
   // The peer's unit id from its Hello; 0 until heard or when it has none.
   uint32_t peerUnitId() const { return peerUnit; }
+  // Today by the other unit's clock (Anki day number), 0 when it has none or has not been heard.
+  int32_t peerClockDay() const { return peerDay; }
+  // The other unit's device (BoardKind), BOARD_UNKNOWN until heard.
+  uint8_t peerBoard() const { return peerBoardKind; }
   // Left unit: ask for the right unit's journal entries from `from` (1-based), up to JOURNAL_WINDOW of them. Nothing
   // confirms a request: the left unit asks again for whatever did not arrive.
   bool requestJournal(uint32_t from, uint8_t count, uint32_t nowMs);
@@ -240,11 +250,16 @@ class Session {
   bool remoteDelivered = true;
   bool sleepRequested = false;
   bool endRequested = false;
+  AnkiOpen ankiOpenIn;
+  bool ankiOpenReady = false;
+  bool haveAnkiOpenSeq = false;
 
   std::string bookPath;       // the open book
   std::string requestedPath;  // the newest path received
   uint32_t peerBookId = 0;
   uint32_t peerUnit = 0;
+  int32_t peerDay = 0;
+  uint8_t peerBoardKind = BOARD_UNKNOWN;
   // Journal exchange.
   uint32_t journalReqFrom = 0;
   uint8_t journalReqCount = 0;
@@ -333,6 +348,7 @@ class Session {
   // Anki card: left side the newest one and whether it is confirmed; right side the newest one not yet taken.
   AnkiCard ankiCardOut;
   uint16_t ankiCardSeq = 0;
+  uint16_t ankiCardBaseSeq = 0;  // first view of the card on screen (later views of it only change face or rating)
   bool ankiCardSent = false;
   bool ankiCardAcked_ = false;
   uint32_t lastAnkiCardTx = 0;

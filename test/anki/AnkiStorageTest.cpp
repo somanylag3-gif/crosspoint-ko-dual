@@ -505,7 +505,7 @@ int main(int argc, char** argv) {
     ReviewState previous, remote;
     assert(storage.load(deck.id, true, remoteCard.id, previous) != LoadResult::Error);
     assert(schedule(previous, 1000, Rating::Good, remote));
-    // A follower may have missed earlier sessions, but never replaces newer local state.
+    // A follower may have missed earlier sessions: a torn install keeps the previous state.
     remote.sequence += 4;
     remote.reviews += 4;
     uint8_t bytes[STATE_BYTES];
@@ -525,11 +525,18 @@ int main(int argc, char** argv) {
     auto conflicting = remote;
     conflicting.stability += 1;
     encodeState(conflicting, bytes);
-    assert(!storage.installRemote(deck.fingerprint, true, bytes));
+    // CrossPoint KO Dual: the left unit decides. Its record replaces this unit's, even at the same sequence.
+    assert(storage.installRemote(deck.fingerprint, true, bytes));
+    assert(storage.load(deck.id, true, remoteCard.id, previous) == LoadResult::Valid &&
+           previous.stability == conflicting.stability);
+    encodeState(remote, bytes);
+    assert(storage.installRemote(deck.fingerprint, true, bytes));  // and back
     assert(schedule(remote, remote.dueDay, Rating::Good, conflicting));
     assert(storage.commit(deck.id, true, remote, conflicting));
     encodeState(remote, bytes);
-    assert(!storage.installRemote(deck.fingerprint, true, bytes));
+    // Newer state of this unit's own (studied alone) gives way to the left unit's older record too.
+    assert(storage.installRemote(deck.fingerprint, true, bytes));
+    assert(storage.load(deck.id, true, remoteCard.id, previous) == LoadResult::Valid && previous.sequence == remote.sequence);
     bytes[60] ^= 1;
     assert(!storage.installRemote(deck.fingerprint, true, bytes));
     assert(storage.profileHash(0, false, deck.language) != storage.profileHash(-1, true, deck.language));

@@ -31,6 +31,8 @@ TEST(UnitLinkProtocolTest, MessagesRoundTrip) {
   h.linked = true;
   h.display.night = true;
   h.display.textAa = false;
+  h.clockDay = 20790;
+  h.board = BOARD_X4_PRO;
   h.display.brightness = 65;
   h.display.warmth = 30;
   h.display.lightOn = true;
@@ -44,6 +46,8 @@ TEST(UnitLinkProtocolTest, MessagesRoundTrip) {
   EXPECT_TRUE(g.linked);
   EXPECT_TRUE(g.display.night);
   EXPECT_FALSE(g.display.textAa);
+  EXPECT_EQ(g.clockDay, 20790);
+  EXPECT_EQ(g.board, BOARD_X4_PRO);
   EXPECT_EQ(g.display.brightness, 65);
   EXPECT_EQ(g.display.warmth, 30);
   EXPECT_TRUE(g.display.lightOn);
@@ -271,4 +275,22 @@ TEST(UnitLinkProtocolTest, CloseRoundTrips) {
   ASSERT_TRUE(decodeClose(fr.back(), id));
   EXPECT_EQ(id, 0xCAFEF00Du);
   EXPECT_FALSE(lengthAllowed(Type::Close, 3));
+}
+
+TEST(UnitLinkProtocolTest, AnkiOpenRoundTrip) {
+  uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+  Parser p;
+  std::vector<Frame> fr;
+  AnkiOpen o;
+  o.seq = 7;
+  o.deckHash = 0xA1B2C3D4;
+  o.combined = true;
+  o.language = 1;
+  ASSERT_EQ(feed(p, buf, encodeAnkiOpen(o, buf), fr), 1);
+  AnkiOpen g;
+  ASSERT_TRUE(decodeAnkiOpen(fr.back(), g));
+  EXPECT_EQ(g.seq, 7);
+  EXPECT_EQ(g.deckHash, 0xA1B2C3D4u);
+  EXPECT_TRUE(g.combined);
+  EXPECT_EQ(g.language, 1);
 }

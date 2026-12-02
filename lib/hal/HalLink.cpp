@@ -30,6 +30,8 @@ bool HalLink::radioDown() const { return radio.radioDown(); }
 int HalLink::lastRssi() const { return radio.lastRssi(); }
 uint32_t HalLink::lastRssiAgeMs() const { return radio.lastRssiAgeMs(); }
 uint32_t HalLink::rssiSamples() const { return radio.rssiSamples(); }
+uint32_t HalLink::packetsDropped() const { return radio.packetsDropped(); }
+uint32_t HalLink::sendFailures() const { return radio.sendFailures(); }
 size_t HalLink::write(const uint8_t* data, size_t len) { return radio.write(data, len); }
 int HalLink::read() { return radio.read(); }
 
@@ -51,6 +53,8 @@ bool HalLink::radioDown() const { return false; }
 int HalLink::lastRssi() const { return 0; }
 uint32_t HalLink::lastRssiAgeMs() const { return UINT32_MAX; }
 uint32_t HalLink::rssiSamples() const { return 0; }
+uint32_t HalLink::packetsDropped() const { return 0; }
+uint32_t HalLink::sendFailures() const { return 0; }
 size_t HalLink::write(const uint8_t*, size_t) { return 0; }
 int HalLink::read() { return -1; }
 

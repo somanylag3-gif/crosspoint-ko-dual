@@ -75,9 +75,25 @@ class UnitLinkService {
   // feature asks this first: while the link runs it shows why Wi-Fi is unavailable (end the link first) and returns
   // true, and the caller backs out without touching WiFi.
   static bool blocksWifi(GfxRenderer& renderer);
+  // CrossPoint KO Dual: one pairing for reading and Anki. Anki's two-unit study runs its own session on the same radio:
+  // the reading link steps aside (radio off, no restart) and comes back on the saved side when Anki is left.
+  // suspendForAnki() is true when the link was running and has stopped.
+  bool suspendForAnki();
+  void resumeAfterAnki(GfxRenderer& renderer);
+  // The other unit follows into Anki on this deck (fingerprint 0 for a combined deck), whichever side starts. Call before
+  // suspendForAnki(); the request goes out a few times, as nothing confirms it.
+  void sendAnkiOpen(uint32_t deckHash, bool combined, uint8_t language);
+  // The side this unit pairs on (Left / Right), or false when no pairing is set up.
+  static bool pairedSide(unitlink::Role& role);
   // Ends the link and restarts the unit so USB comes back.
   // tellPeer: the other unit ends its link too.
   void endAndRestart(bool tellPeer = true);
+
+  // Ending the link: each step's time (RTC clock, which runs on through the restart) goes to /.crosspoint/linkend.log,
+  // so the time an end takes can be read from the SD card on a unit without a serial log (X4 Pro). Boot steps are
+  // logged only right after an end.
+  static void traceEnd(const char* step);
+  static void traceBoot(const char* step, bool last = false);
 
   // Both units must derive the same ids from the same files and settings.
   static uint32_t bookIdFor(const std::string& epubPath);
@@ -131,6 +147,9 @@ class UnitLinkService {
   static constexpr unsigned long STATUS_SETTLE_MS =
       6000;  // the other unit can be busy opening a book for about that long
   uint8_t settledKey = 0;
+  uint8_t loggedStatusKey = 0xFF;  // last status written to the log
+  unsigned long diagAtMs = 0;       // last diagnostics line
+  uint32_t droppedAtLastCheck = 0;  // refused packets when the locked peer was last heard
   uint8_t pendingKey = 0;
   unsigned long pendingKeySince = 0;
   unsigned long receiveStartMs = 0;
@@ -155,5 +174,10 @@ class UnitLinkService {
   unsigned long lastUartRestartMs = 0;
   unitlink::Session session;
   bool ending = false;
+  bool suspended = false;
+  bool linkAnnounced = false;          // "linked with ..." shown since boot (not again after Anki)
+  unsigned long announceClearAtMs = 0;  // when the popup is drawn over by the screen again
+  void announceLink();
+  uint8_t ankiOpenSeq = 0;  // stopped for Anki's two-unit study; resumes after
   bool peerAskedSleep = false;
 };

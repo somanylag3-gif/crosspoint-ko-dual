@@ -77,6 +77,15 @@ class EpubReaderActivity final : public ReaderActivity {
   // page to show is known (before drawing) and the loop task sends it, because the link session belongs to the loop
   // task, so both units draw at the same time.
   bool linkLeader() const;
+  // CrossPoint KO Dual: the left unit's pages in this chapter are those with (page - linkShift) even. A chapter whose
+  // last page fell on the left unit lends its successor's first page to the right unit, so that chapter goes on from
+  // page 1 (shift 1) and no blank page is shown between chapters.
+  int linkShift = 0;
+  int linkShiftNext = 0;    // shift of the chapter a forward turn is loading
+  int8_t linkBackMode = -1;
+  // Right unit: it moved on to the next chapter's first page beside the left unit's last page of this one.
+  int borrowedFromSpine = -1;
+  int borrowedFromPage = -1;  // a backward turn into the previous chapter: 1 its last page on the left, 0 on the right
   bool linkFollower() const;
   void serviceLink();
   void applyRemoteJump(const unitlink::JumpRequest& jump);

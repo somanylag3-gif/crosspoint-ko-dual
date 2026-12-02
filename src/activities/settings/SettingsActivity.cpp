@@ -141,12 +141,7 @@ void SettingsActivity::rebuildSettings() {
   addAction(SettingsSection::Network, StrId::STR_KOREADER_SYNC, SettingAction::KOReaderSync);
   addAction(SettingsSection::Network, StrId::STR_OPDS_SERVERS, SettingAction::OPDSBrowser);
   addAction(SettingsSection::Network, StrId::STR_PLUGINS, SettingAction::Plugins);
-#if defined(UNITLINK_ESPNOW)
-  // CrossPoint KO Dual: two units over ESP-NOW. While the link runs, ending it takes one press.
-  addAction(SettingsSection::Network, StrId::STR_LINK_UNIT, SettingAction::LinkUnit);
-  if (UnitLinkService::get().running())
-    addAction(SettingsSection::Network, StrId::STR_LINK_CANCEL, SettingAction::EndLink);
-#endif
+  // CrossPoint KO Dual: the two-unit link is paired and ended from the home screen (HomeMenuItem::LINK).
 
   // OTA fetches this board's own release asset (see OtaUpdater); boards whose
   // asset isn't published yet just report no update available. The Picco's

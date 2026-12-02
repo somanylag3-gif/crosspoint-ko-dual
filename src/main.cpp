@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <esp_private/system_internal.h>
 #include <BlePageTurner.h>
 #include <BoardConfig.h>
 #include <Epub.h>
@@ -293,6 +294,18 @@ static void silentRestartTo(const uint32_t target, const char* targetName) {
 }
 
 void silentRestart() { silentRestartTo(SILENT_REBOOT_TARGET_HOME, "home"); }
+
+// CrossPoint KO Dual: ending the two-unit link. On the X4 Pro, after Anki, drawing the "loading" popup here took about
+// 30 s (/.crosspoint/linkend.log: "restarting" to "popup drawn"), while the restart itself takes under 2 s. So no
+// popup: Home is back that quickly anyway. The shutdown handlers are skipped too: everything worth keeping is on the
+// card already, and stopping the radio there has hung before.
+void silentRestartSkippingShutdown() {
+  if (deepSleepInProgress) return;
+  armSilentReboot(SILENT_REBOOT_TARGET_HOME);
+  LOG_DBG("MAIN", "Silent restart (target=home, no popup, no shutdown handlers)");
+  delay(50);
+  esp_restart_noos();
+}
 
 void silentRestartToReader() { silentRestartTo(SILENT_REBOOT_TARGET_READER, "reader"); }
 
@@ -780,6 +793,7 @@ void setup() {
   HalSystem::checkPanic();
 
   APP_STATE.loadFromFile();
+  UnitLinkService::traceBoot("boot: card ready");
   touchlock::restore();
   const bool isSleepWake = wakeupReason == HalGPIO::WakeupReason::PowerButton;
   const bool isPersistedSleepWake = isSleepWake && !APP_STATE.showBootScreen;
@@ -978,6 +992,7 @@ void setup() {
     delay(10);
     gpio.update();
   }
+  UnitLinkService::traceBoot("boot: home shown", /*last=*/true);
 
   // A linked pair comes back linked after a sleep or restart (not after a crash or in recovery mode).
   if (!rebootedFromPanic && !recoveryFirmwareMode) UnitLinkService::get().startFromSavedSide(renderer);

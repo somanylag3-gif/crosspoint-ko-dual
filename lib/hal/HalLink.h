@@ -33,6 +33,9 @@ class HalLink : public unitlink::Port {
   int lastRssi() const;
   uint32_t lastRssiAgeMs() const;
   uint32_t rssiSamples() const;
+  // Packets refused (another sender while a peer is locked, or no room) and sends that failed: for the diagnostics log.
+  uint32_t packetsDropped() const;
+  uint32_t sendFailures() const;
 
   size_t write(const uint8_t* data, size_t len) override;
   int read() override;

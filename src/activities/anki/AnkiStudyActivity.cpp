@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 #include <FontCacheManager.h>
+#include <HalClock.h>
+#include <HalGPIO.h>
 #include <HalMemory.h>
 #include <I18n.h>
 #include <Memory.h>
@@ -12,6 +14,7 @@
 #include <UnitLinkSession.h>
 
 #include "anki/AnkiSync.h"
+#include "util/UnitLinkService.h"
 #endif
 
 #include <algorithm>
@@ -29,6 +32,15 @@ constexpr Button STUDY_BUTTONS[] = {Button::Up,    Button::Down,    Button::Left
 constexpr int DATE_DIGITS[] = {2, 3, 5, 6, 8, 9};
 constexpr int SHORT_DATE_DIGITS[] = {0, 1, 3, 4, 6, 7};
 constexpr int DATE_DIGIT_COUNT = sizeof(DATE_DIGITS) / sizeof(DATE_DIGITS[0]);
+
+// CrossPoint KO Dual: today from this unit's clock (the X4 Pro has an RTC; the X4 has none), as an Anki day number.
+bool clockToday(int32_t& day) {
+  struct tm now {};
+  if (!halClock.isAvailable() || !halClock.localTime(now) || now.tm_year + 1900 < 2025) return false;
+  char text[11];
+  std::snprintf(text, sizeof(text), "%04d-%02d-%02d", now.tm_year + 1900, now.tm_mon + 1, now.tm_mday);
+  return anki::parseDate(text, day);
+}
 // Indexed by anki::Language: 12pt answer face, then 36/30/24pt word faces.
 constexpr const char* FONT_PATHS[anki::LANGUAGE_COUNT] = {"/Anki/fonts/Japanese_12.epdfont",
                                                           "/Anki/fonts/English_12.epdfont"};
@@ -123,6 +135,13 @@ void AnkiStudyActivity::onEnter() {
     return;
   }
   if (result == anki::LoadResult::Valid) anki::formatDate(state.lastDay, date, sizeof(date));
+  // A unit with a clock knows today: the date screen starts on it (still editable, and never before the last day).
+  int32_t clockDay = 0;
+  if (clockToday(clockDay) && (result != anki::LoadResult::Valid || clockDay >= state.lastDay)) {
+    anki::formatDate(clockDay, date, sizeof(date));
+    dateKnown = true;
+    autoStart = true;  // nothing to pick: study starts as soon as the left unit has merged the right unit's progress
+  }
   // This SD card's unit id for the review journal, created on first use. Without it nothing is journaled (logged);
   // study itself never depends on the journal.
   if (!storage.syncIdentity(esp_random() | 1u)) LOG_ERR("ANKI", "Review journal unavailable (unit id)");
@@ -137,7 +156,24 @@ void AnkiStudyActivity::onEnter() {
   requestUpdate();
 }
 void AnkiStudyActivity::onExit() {
+#ifdef UNITLINK_ESPNOW
+  // Left by any way (Back, the Home key, sleep): the other unit leaves the study too. Nothing confirms it, so it goes
+  // out a few times (a repeat is harmless: the peer takes it once).
+  if (link && link->session.isLinked()) {
+    for (int i = 0; i < 3; i++) {
+      link->session.sendEnd();
+      link->port.flush();
+      delay(20);
+    }
+  }
+#endif
   link.reset();
+#ifdef UNITLINK_ESPNOW
+  if (readingLinkPaused) {
+    readingLinkPaused = false;
+    UnitLinkService::get().resumeAfterAnki(renderer);
+  }
+#endif
   for (int i = loadedWordFonts - 1; i >= 0; --i) {
     renderer.removeFont(FONT_ID - 1 - i);
     wordFonts[i].reset();
@@ -155,8 +191,9 @@ bool AnkiStudyActivity::allUp() const {
     if (mappedInput.isPressed(b)) return false;
   return true;
 }
-void AnkiStudyActivity::fail() {
-  LOG_ERR("ANKI", "Study stopped: deck/font/date/progress I/O or validation error");
+void AnkiStudyActivity::fail(const int line) {
+  LOG_ERR("ANKI", "Study stopped (AnkiStudyActivity.cpp:%d): deck/font/date/progress I/O or validation error", line);
+  failLine = line;  // shown on the error screen: a unit without a serial port (X4 Pro) has no other way to tell
   link.reset();
   awaitingPeerSave = false;
   view = View::Error;
@@ -317,9 +354,12 @@ bool AnkiStudyActivity::startLink() {
     LOG_ERR("ANKI", "OOM: link session (%u bytes)", unsigned(sizeof(Link)));
     return false;
   }
+  // One pairing for reading and Anki: a running reading link steps aside for this session and resumes on exit.
+  if (UnitLinkService::get().suspendForAnki()) readingLinkPaused = true;
   // Anki never transfers a book over the link: the small ring is enough and leaves the X4 about 4 KB more heap.
   if (link->port.active() || !link->port.begin(HalEspNowLink::DEFAULT_CHANNEL, HalEspNowLink::SMALL_RX_RING_BYTES)) {
     LOG_ERR("ANKI", "Radio unavailable: %s", link->port.lastError());
+    std::snprintf(failDetail, sizeof(failDetail), "radio: %s", link->port.lastError());
     link.reset();
     return false;
   }
@@ -330,6 +370,8 @@ bool AnkiStudyActivity::startLink() {
   config.ankiStorageAck = true;
   config.sessionToken = esp_random() | 1u;
   config.unitId = storage.deviceId();
+  int32_t clockDay = 0;
+  if (clockToday(clockDay)) config.clockDay = clockDay;  // a left unit without a clock takes today from it
   link->session.start(config, millis());
   lastRemoteActivity = millis();
   return true;
@@ -388,8 +430,16 @@ bool AnkiStudyActivity::pollLink() {
     uint8_t peer[6];
     if (link->port.lastSender(peer)) link->port.lockPeer(peer);
   }
-  RenderLock lock;
-  if (session.status() == unitlink::Status::Incompatible) {
+  // CrossPoint KO Dual: not while the screen is being drawn. Waiting for it here held the main loop for each e-ink
+  // refresh, and presses or taps made meanwhile were lost; the session keeps what came in for the next pass.
+  RenderLock lock(RenderLock::Mode::Try);
+  if (!lock.ownsLock()) return false;
+  // The other unit may still be on the reading link (a book, its text settings): that is not a mismatch, it has not
+  // joined the study yet. Only another firmware or the same side stops the study.
+  if (session.status() == unitlink::Status::Incompatible &&
+      (session.incompatibleReasons() & (unitlink::INCOMPATIBLE_VERSION | unitlink::INCOMPATIBLE_ROLE))) {
+    LOG_ERR("ANKI", "Link incompatible (reasons 0x%02x)", static_cast<unsigned>(session.incompatibleReasons()));
+    std::snprintf(failDetail, sizeof(failDetail), "link 0x%02x", static_cast<unsigned>(session.incompatibleReasons()));
     fail();
     return true;
   }
@@ -405,8 +455,38 @@ bool AnkiStudyActivity::pollLink() {
     linkWasUp = up;
     requestUpdate();
   }
+  // The right unit follows the left one out even when its "end" never arrived: once paired, a left unit heard on
+  // another session (its reading link, a book) for a few seconds has left the study.
+  if (up) everLinked = true;
+  if (mode == Mode::Right && everLinked && session.status() == unitlink::Status::Incompatible &&
+      (session.incompatibleReasons() & unitlink::INCOMPATIBLE_BOOK)) {
+    if (!peerAwaySince) peerAwaySince = millis();
+    if (millis() - peerAwaySince >= 3000) {
+      LOG_INF("ANKI", "The left unit left the study; following it out");
+      link.reset();
+      onGoHome();  // home, not the deck list: the left unit picks the next deck and this unit follows it in again
+      return true;
+    }
+  } else {
+    peerAwaySince = 0;
+  }
+  // The left unit has no clock but the right unit has: its date screen starts on the right unit's today.
+  if (mode == Mode::Left && view == View::Date && !dateKnown && up && session.peerClockDay() > 0) {
+    anki::ReviewState last;
+    if (storage.calendar(last) != anki::LoadResult::Error &&
+        (!last.reviews || session.peerClockDay() >= last.lastDay)) {
+      anki::formatDate(session.peerClockDay(), date, sizeof(date));
+      invalidDate = false;
+      requestUpdate();
+    }
+    dateKnown = true;
+  }
   if (session.takeEndRequest()) {
     link.reset();
+    if (mode == Mode::Right) {  // the left unit left the study: this one follows it out, to home
+      onGoHome();
+      return true;
+    }
     view = View::Done;
     requestUpdate();
     return true;
@@ -450,7 +530,7 @@ bool AnkiStudyActivity::pollLink() {
           return true;
         }
         today = card.day;
-        if (!storage.confirmDate(today)) {
+        if (!storage.followDate(today)) {  // the left unit's day, even an earlier one
           fail();
           return true;
         }
@@ -506,26 +586,58 @@ void AnkiStudyActivity::loop() {
   if (pollLink()) return;
   // Rearm only after a quiet all-released interval. Cross-key chords and the
   // gesture that entered this Activity cannot select or confirm an answer.
+  int pressed = 0;
+  Button action = Button::Confirm;
   if (!armed) {
     if (!allUp()) {
       releasedAt = millis();
-      return;
+    } else if (millis() - releasedAt >= 60) {
+      armed = true;
     }
-    if (millis() - releasedAt >= 60) armed = true;
-    return;
+  } else {
+    for (Button b : STUDY_BUTTONS)
+      if (mappedInput.wasPressed(b)) {
+        ++pressed;
+        action = b;
+      }
   }
-  int pressed = 0;
-  Button action = Button::Confirm;
-  for (Button b : STUDY_BUTTONS)
-    if (mappedInput.wasPressed(b)) {
-      ++pressed;
-      action = b;
+  // A touch unit (X4 Pro) has only the two side buttons (Up / Down): a tap stands in for the front row. Left third =
+  // Left (previous digit / Again), middle = Confirm (start / show / next page), right third = Right (next digit /
+  // Good); a back swipe = Back.
+  if (armed && !pressed && mappedInput.hasTouch()) {
+    int x = 0, y = 0;
+    if (mappedInput.wasBackGesture()) {
+      pressed = 1;
+      action = Button::Back;
+    } else if (mappedInput.wasScreenTapped(x, y)) {
+      const int third = renderer.getScreenWidth() / 3;
+      pressed = 1;
+      action = x < third ? Button::Left : x >= 2 * third ? Button::Right : Button::Confirm;
     }
-  if (!pressed) return;
-  armed = false;
-  releasedAt = millis();
-  if (pressed != 1) return;
-  RenderLock lock;
+  }
+  // A unit that knows today from its clock skips the date screen (it starts the day itself).
+  if (armed && !pressed && autoStart && view == View::Date && journalSyncDone()) {
+    autoStart = false;
+    pressed = 1;
+    action = Button::Confirm;
+  }
+  if (pressed) {
+    armed = false;
+    releasedAt = millis();
+    if (pressed == 1 && queuedCount < QUEUED_MAX) queued[queuedCount++] = action;
+  }
+  // CrossPoint KO Dual: a press is kept until the screen is free. Waiting for the lock here held the main loop for the
+  // whole e-ink refresh (about a second), and a quick second press or tap made in that time was never read.
+  if (!queuedCount) return;
+  RenderLock lock(RenderLock::Mode::Try);
+  if (!lock.ownsLock()) return;
+  action = queued[0];
+  for (int i = 1; i < queuedCount; i++) queued[i - 1] = queued[i];
+  queuedCount--;
+  handleAction(action, lock);
+}
+
+void AnkiStudyActivity::handleAction(const Button action, RenderLock& lock) {
   if (awaitingPeerSave) {
 #ifdef UNITLINK_ESPNOW
     if (action == Button::Back && link) {
@@ -545,10 +657,12 @@ void AnkiStudyActivity::loop() {
         page = (page + 1) % pageCount;
         requestUpdate();
       } else {
-        const auto remote = action == Button::Back                             ? unitlink::AnkiAction::Back
-                            : control.face == anki::Face::Question             ? unitlink::AnkiAction::Reveal
-                            : (action == Button::Up || action == Button::Left) ? unitlink::AnkiAction::Again
-                                                                               : unitlink::AnkiAction::Good;
+        // By key, not by what this screen shows: a second press made before the left unit's new view arrived still
+        // means what the user pressed (on the question, Again or Good shows the answer on the left unit as before).
+        const auto remote = action == Button::Back                                 ? unitlink::AnkiAction::Back
+                            : (action == Button::Up || action == Button::Left)    ? unitlink::AnkiAction::Again
+                            : (action == Button::Down || action == Button::Right) ? unitlink::AnkiAction::Good
+                                                                                  : unitlink::AnkiAction::Reveal;
         link->session.sendAnkiKey(remote, millis());
       }
     }
@@ -571,10 +685,12 @@ void AnkiStudyActivity::loop() {
   }
   switch (view) {
     case View::Date:
+      if (autoStart && action != Button::Confirm) return;  // today from the clock: no picking
       if (action == Button::Left) digit = (digit + DATE_DIGIT_COUNT - 1) % DATE_DIGIT_COUNT;
       if (action == Button::Right) digit = (digit + 1) % DATE_DIGIT_COUNT;
       if (action == Button::Up || action == Button::Down) {
         invalidDate = false;
+        dateKnown = true;  // edited by hand: a date heard later does not overwrite it
         char& value = date[DATE_DIGITS[digit]];
         value = '0' + (value - '0' + (action == Button::Up ? 1 : 9)) % 10;
       }
@@ -698,6 +814,7 @@ void AnkiStudyActivity::drawControls() {
   const char* down = "";
   switch (view) {
     case View::Date:
+      if (autoStart) break;  // today from the clock: nothing to pick, it starts by itself
       ok = tr(STR_ANKI_START);
       left = tr(STR_ANKI_PREV_DIGIT);
       right = tr(STR_ANKI_NEXT_DIGIT);
@@ -726,6 +843,29 @@ void AnkiStudyActivity::drawControls() {
   const auto labels = mappedInput.mapLabels(back, ok, left, right);
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   GUI.drawSideButtonHints(renderer, up, down);
+  // CrossPoint KO Dual: a touch unit with edge buttons (X4 Pro) gets no button hints from the theme, but in study the
+  // two edge keys rate the card, so they are labelled as on the X4: the left key Again, the right key Good, each turning
+  // into its confirm label once picked.
+  if (mappedInput.hasTouch() && gpio.hasEdgeSideButtons()) {
+    const int width = UITheme::getInstance().getMetrics().sideButtonHintsWidth;  // the room bodyArea() leaves
+    // Beside the X4 Pro's edge keys (measured from photos of the panel and confirmed on the unit).
+    constexpr int height = 125;
+    constexpr int top = 175;
+    constexpr int radius = 6;
+    if (up[0] != '\0') {
+      renderer.fillRect(0, top, width, height, false);
+      renderer.drawRoundedRect(0, top, width, height, 1, radius, false, true, false, true, true);
+      const int textWidth = renderer.getTextWidth(SMALL_FONT_ID, up);
+      renderer.drawTextRotated90CW(SMALL_FONT_ID, 0, top + (height + textWidth) / 2, up);
+    }
+    if (down[0] != '\0') {
+      const int x = renderer.getScreenWidth() - width;
+      renderer.fillRect(x, top, width, height, false);
+      renderer.drawRoundedRect(x, top, width, height, 1, radius, true, false, true, false, true);
+      const int textWidth = renderer.getTextWidth(SMALL_FONT_ID, down);
+      renderer.drawTextRotated90CW(SMALL_FONT_ID, x, top + (height + textWidth) / 2, down);
+    }
+  }
 }
 
 void AnkiStudyActivity::render(RenderLock&&) {
@@ -735,7 +875,8 @@ void AnkiStudyActivity::render(RenderLock&&) {
                             ? (control.face == anki::Face::Question ? tr(STR_ANKI_QUESTION) : tr(STR_ANKI_ANSWER))
                             : nullptr;
   GUI.drawHeader(renderer, UITheme::getInstance().getHeaderRect(renderer, true, true), tr(STR_ANKI), caption);
-  if (mode != Mode::Single && view != View::Date && view != View::Error && !linkWasUp) {
+  // A unit that knows today (clock) never shows the date picker: it waits for the other unit, then starts.
+  if (mode != Mode::Single && (view != View::Date || autoStart) && view != View::Error && !linkWasUp) {
     renderer.drawText(UI_FONT_ID, body.x, body.y, tr(STR_ANKI_LINK_WAIT));
     drawControls();
     renderer.displayBuffer(HalDisplay::FAST_REFRESH);
@@ -759,7 +900,7 @@ void AnkiStudyActivity::render(RenderLock&&) {
       prefix[1] = 0;
       const int digitWidth = renderer.getTextAdvanceX(dateFont, prefix, EpdFontFamily::REGULAR);
       const int underlineY = y + renderer.getLineHeight(dateFont) + 6;
-      renderer.drawLine(digitX, underlineY, digitX + digitWidth - 1, underlineY, 2, true);
+      if (!autoStart) renderer.drawLine(digitX, underlineY, digitX + digitWidth - 1, underlineY, 2, true);
       if (invalidDate) renderer.drawText(UI_FONT_ID, body.x, underlineY + 24, tr(STR_ANKI_DATE_RANGE));
 #ifdef UNITLINK_ESPNOW
       if (mode == Mode::Left && link && link->syncStarted && !journalSyncDone()) {
@@ -787,30 +928,39 @@ void AnkiStudyActivity::render(RenderLock&&) {
       auto scope = renderer.getFontCacheManager()->createPrewarmScope();
       for (int pass = 0; pass < 2; ++pass) {
         if (pass == 1) scope.endScanAndPrewarm();
-        for (size_t i = 0; i < wordLineCount; ++i) {
-          const auto& line = lines[i];
-          std::memcpy(lineText, storage.card->fields[0] + line.start, line.length);
-          lineText[line.length] = 0;
-          const int x = body.x + (body.width - questionWidth(lineText)) / 2;
-          renderer.drawText(wordFontId, x, wordTop + i * wordLineHeight(), lineText);
+        // CrossPoint KO Dual: on the answer face the pair splits the card. The left unit keeps the word and adds its
+        // reading under it; the right unit shows the meaning and the example, moved up to where the word would be.
+        const bool answer = control.face == anki::Face::Answer;
+        const bool rightAnswer = mode == Mode::Right && answer;
+        if (!rightAnswer) {
+          for (size_t i = 0; i < wordLineCount; ++i) {
+            const auto& line = lines[i];
+            std::memcpy(lineText, storage.card->fields[0] + line.start, line.length);
+            lineText[line.length] = 0;
+            const int x = body.x + (body.width - questionWidth(lineText)) / 2;
+            renderer.drawText(wordFontId, x, wordTop + i * wordLineHeight(), lineText);
+          }
         }
-        if (!question) {
-          drawAnswerField(1, regions.readingTop, 1, answerLineHeight());
-          drawAnswerField(2, regions.meaningTop, regions.meaningRows, meaningLineHeight());
-          renderer.drawLine(body.x, body.y + regions.exampleTop - 6, body.x + body.width - 1,
-                            body.y + regions.exampleTop - 6);
-          drawAnswerField(3, regions.exampleTop, regions.exampleRows, answerLineHeight());
+        if (answer && mode != Mode::Right) drawAnswerField(1, regions.readingTop, 1, answerLineHeight());
+        if (answer && mode != Mode::Left) {
+          const int up = rightAnswer ? regions.meaningTop - regions.wordTop : 0;
+          drawAnswerField(2, regions.meaningTop - up, regions.meaningRows, meaningLineHeight());
+          renderer.drawLine(body.x, body.y + regions.exampleTop - up - 6, body.x + body.width - 1,
+                            body.y + regions.exampleTop - up - 6);
+          drawAnswerField(3, regions.exampleTop - up, regions.exampleRows, answerLineHeight());
         }
         const int statusY = body.y + body.height + 12;
-        const char* hint = question ? tr(STR_ANKI_REVEAL_SHORT) : tr(STR_ANKI_RATE_SHORT);
-        if (!question) {
+        // The left unit keeps the question on screen, but once the answer is shown it reports the picked rating like
+        // the right unit does, so a change of mind (Again, then Good) is visible before the second press confirms it.
+        const bool answerShown = control.face == anki::Face::Answer;
+        const char* hint = answerShown ? tr(STR_ANKI_RATE_SHORT) : tr(STR_ANKI_REVEAL_SHORT);
+        if (answerShown) {
           if (control.selected == anki::Rating::Again)
             hint = tr(STR_ANKI_AGAIN_STATUS);
           else if (control.selected == anki::Rating::Good)
             hint = tr(STR_ANKI_GOOD_STATUS);
           if (saveFailed) hint = mode == Mode::Right ? tr(STR_ANKI_LINK_RETRY) : tr(STR_ANKI_SAVE_STATUS);
         }
-        if (mode == Mode::Left && control.face == anki::Face::Answer) hint = tr(STR_ANKI_RATE_SHORT);
         if (awaitingPeerSave) hint = tr(STR_ANKI_LINK_SAVING);
         renderer.drawText(UI_FONT_ID, body.x, statusY, hint);
         if (!question && pageCount > 1) {
@@ -826,6 +976,11 @@ void AnkiStudyActivity::render(RenderLock&&) {
       break;
     case View::Error:
       renderer.drawText(UI_FONT_ID, body.x, body.y, tr(STR_ANKI_ERROR));
+      if (failLine) {
+        char where[96];
+        std::snprintf(where, sizeof(where), "#%d %s", failLine, failDetail);
+        renderer.drawText(UI_FONT_ID, body.x, body.y + 40, where);
+      }
       break;
     case View::Loading:
       renderer.drawText(UI_FONT_ID, body.x, body.y, tr(STR_ANKI_LOADING));

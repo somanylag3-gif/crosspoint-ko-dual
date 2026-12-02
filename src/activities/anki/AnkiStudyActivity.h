@@ -38,6 +38,10 @@ class AnkiStudyActivity final : public Activity {
   bool journalSyncDone() const;
   void publishCard();
   void studyAction(MappedInputManager::Button action);
+  void handleAction(MappedInputManager::Button action, RenderLock& lock);  // a press, with the render lock held
+  static constexpr int QUEUED_MAX = 4;
+  MappedInputManager::Button queued[QUEUED_MAX]{};  // presses waiting for the screen to be free
+  int queuedCount = 0;
   struct Line {
     uint16_t start = 0;
     uint16_t length = 0;
@@ -78,13 +82,21 @@ class AnkiStudyActivity final : public Activity {
   bool fontLoaded = false;
   bool saveFailed = false;
   bool invalidDate = false;
+  int failLine = 0;         // where the study stopped (shown with the error)
+  char failDetail[48] = "";  // why, when known (the radio's error)
+  bool everLinked = false;            // the pair has been up in this study
+  unsigned long peerAwaySince = 0;    // the left unit heard on another session since then
+  bool readingLinkPaused = false;  // the reading link stepped aside for this session
+  bool autoStart = false;  // today came from this unit's clock: confirm the date screen without a press
+  bool dateKnown = false;  // the date screen holds today (from a clock, or edited): nothing replaces it
   bool allUp() const;
   bool loadFont();
   bool loadFace(int id, const char* path, std::unique_ptr<SdFontData>& data, std::unique_ptr<SdFont>& face);
   bool glyphsAvailable() const;
   bool layout();
   bool advance();
-  void fail();
+  // line: where it failed (the caller's line, for the log)
+  void fail(int line = __builtin_LINE());
   Rect bodyArea() const;
   int wordLineHeight() const;
   int answerLineHeight() const;

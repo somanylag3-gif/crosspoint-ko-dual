@@ -12,9 +12,10 @@ namespace unitlink {
 constexpr uint8_t SOF = 0xA5;
 constexpr size_t MAX_PAYLOAD = 200;  // room for a book path
 constexpr size_t FRAME_OVERHEAD = 5;
-constexpr uint8_t PROTOCOL_VERSION = 13;  // 9: unit id in Hello, Anki journal exchange (24..26); 10/11: Korean layout
+constexpr uint8_t PROTOCOL_VERSION = 16;  // 9: unit id in Hello, Anki journal exchange (24..26); 10/11: Korean layout
                                           // blob; 12: text anti-aliasing in the display state; 13: status bar
-                                          // and orientation in the layout blob
+                                          // and orientation in the layout blob; 14: clock day in Hello;
+                                          // 15: AnkiOpen; 16: the sender's board in Hello
 
 enum class Type : uint8_t {
   Hello = 1,  // pairing and heartbeat: role, version, book id, layout hash, whether the sender considers itself linked
@@ -46,9 +47,11 @@ enum class Type : uint8_t {
   JournalReq = 24,   // left -> right: send your journal entries from this seq, so many of them
   JournalData = 25,  // right -> left: one journal entry (its seq and the 160-byte record)
   JournalEnd = 26,   // right -> left: how many entries the right unit's journal holds (ends each answer)
+  // CrossPoint KO Dual: one pairing for reading and Anki. Sent on the reading link just before it steps aside.
+  AnkiOpen = 27,  // either way: open Anki on this deck, on your own side (see AnkiOpen)
 };
 
-constexpr size_t HELLO_LEN = 24;
+constexpr size_t HELLO_LEN = 29;
 constexpr size_t PAGE_STATE_LEN = 6;
 constexpr size_t LAYOUT_BLOB_LEN = 87;  // 15 one-byte text settings (Korean CrossPoint), the 64-byte reader font
                                         // path, 7 status bar settings and the reading orientation
@@ -70,6 +73,7 @@ constexpr size_t ANKI_COMMIT_LEN = 11 + ANKI_STATE_LEN;  // seq, deck hash, flag
 constexpr size_t JOURNAL_ENTRY_LEN = 160;                // anki::JOURNAL_ENTRY_BYTES, carried opaque
 constexpr size_t JOURNAL_REQ_LEN = 5;                    // from seq, count
 constexpr size_t JOURNAL_DATA_LEN = 4 + JOURNAL_ENTRY_LEN;  // seq, entry
+constexpr size_t ANKI_OPEN_LEN = 7;  // seq, deck fingerprint, flags (bit 0 combined), language
 constexpr uint8_t JOURNAL_WINDOW = 4;                       // entries asked for at once
 
 // Every message has a fixed payload size except Book (a path). Checking the size as soon as it arrives lets the parser
@@ -83,8 +87,9 @@ inline bool lengthAllowed(Type type, size_t len) {
     case Type::Ack:
       return len == 2;
     case Type::Sleep:
-    case Type::End:
       return len == 0;
+    case Type::End:
+      return len == 0 || len == 4;  // 4: the sender's session token (only that session's peer ends)
     case Type::Key:
       return len == KEY_LEN;
     case Type::KeyAck:
@@ -121,6 +126,8 @@ inline bool lengthAllowed(Type type, size_t len) {
       return len == JOURNAL_DATA_LEN;
     case Type::JournalEnd:
       return len == 4;
+    case Type::AnkiOpen:
+      return len == ANKI_OPEN_LEN;
     case Type::AnkiCardAck:
     case Type::AnkiKeyAck:
     case Type::AnkiCommitAck:
@@ -298,6 +305,9 @@ inline uint8_t displayDiff(const DisplayState& a, const DisplayState& b) {
   return m;
 }
 
+// CrossPoint KO Dual: which device a unit is, so the other one can say whom it linked with.
+enum BoardKind : uint8_t { BOARD_UNKNOWN = 0, BOARD_X4 = 1, BOARD_X4_PRO = 2 };
+
 struct Hello {
   Role role = Role::Left;
   uint8_t version = PROTOCOL_VERSION;
@@ -307,6 +317,8 @@ struct Hello {
   DisplayState display;
   uint32_t sessionToken = 0;
   uint32_t unitId = 0;  // the sender's SD-card unit id (Anki review journal); 0 when it has none
+  int32_t clockDay = 0;  // today by the sender's clock (Anki day number); 0 when it has no clock
+  uint8_t board = BOARD_UNKNOWN;  // the sender's device (BoardKind), for "linked with ..."
 };
 
 inline size_t encodeHello(const Hello& h, uint8_t* out) {
@@ -323,6 +335,8 @@ inline size_t encodeHello(const Hello& h, uint8_t* out) {
   p[15] = h.display.locked ? 1 : 0;
   put32(p + 16, h.sessionToken);
   put32(p + 20, h.unitId);
+  put32(p + 24, static_cast<uint32_t>(h.clockDay));
+  p[28] = h.board;
   return encode(Type::Hello, p, sizeof(p), out);
 }
 
@@ -344,6 +358,8 @@ inline bool decodeHello(const Frame& f, Hello& h) {
   h.display.locked = f.payload[15] != 0;
   h.sessionToken = get32(f.payload + 16);
   h.unitId = get32(f.payload + 20);
+  h.clockDay = static_cast<int32_t>(get32(f.payload + 24));
+  h.board = f.payload[28];
   return true;
 }
 
@@ -614,7 +630,7 @@ inline bool decodeAnkiKey(const Frame& f, uint16_t& seq, AnkiAction& action, uin
 
 struct AnkiCommit {
   uint32_t deckHash = 0;
-  uint8_t flags = 0;  // ANKI_COMBINED, or ANKI_COMMIT_MARKS
+  uint8_t flags = 0;  // ANKI_COMBINED, ANKI_COMMIT_RESET, or ANKI_COMMIT_MARKS
   // The left unit's journal entry this state belongs to (0 = none, e.g. a merged result). The right unit then holds
   // the left unit's entries up to it and records that, so a later sync never sends them back to be applied again.
   uint32_t journalSeq = 0;
@@ -624,6 +640,9 @@ struct AnkiCommit {
 // id, the left journal entries the right unit now holds and the right journal entries the left unit applied (u32 LE).
 // The right unit stores them as its marks for the left unit before confirming.
 constexpr uint8_t ANKI_COMMIT_MARKS = 0x80;
+// CrossPoint KO Dual: the left unit has no progress for this card (state bytes 8..15: the card id): the right unit
+// drops its own, so it holds what the left unit holds.
+constexpr uint8_t ANKI_COMMIT_RESET = 0x40;
 
 inline size_t encodeAnkiCommit(uint16_t seq, const AnkiCommit& c, uint8_t* out) {
   uint8_t p[ANKI_COMMIT_LEN];
@@ -636,7 +655,7 @@ inline size_t encodeAnkiCommit(uint16_t seq, const AnkiCommit& c, uint8_t* out) 
 }
 
 inline bool decodeAnkiCommit(const Frame& f, uint16_t& seq, AnkiCommit& c) {
-  if (f.type != Type::AnkiCommit || f.len != ANKI_COMMIT_LEN || (f.payload[6] & ~(ANKI_COMBINED | ANKI_COMMIT_MARKS)))
+  if (f.type != Type::AnkiCommit || f.len != ANKI_COMMIT_LEN || (f.payload[6] & ~(ANKI_COMBINED | ANKI_COMMIT_MARKS | ANKI_COMMIT_RESET)))
     return false;
   seq = get16(f.payload);
   c.deckHash = get32(f.payload + 2);
@@ -685,6 +704,32 @@ inline size_t encodeJournalEnd(uint32_t total, uint8_t* out) {
 inline bool decodeJournalEnd(const Frame& f, uint32_t& total) {
   if (f.type != Type::JournalEnd || f.len != 4) return false;
   total = get32(f.payload);
+  return true;
+}
+
+// The deck the left unit opened in Anki: the right unit opens the same one (a combined deck is a language, no deck).
+struct AnkiOpen {
+  uint8_t seq = 0;
+  uint32_t deckHash = 0;  // the deck's fingerprint (0 for a combined deck)
+  bool combined = false;
+  uint8_t language = 0;
+};
+
+inline size_t encodeAnkiOpen(const AnkiOpen& o, uint8_t* out) {
+  uint8_t p[ANKI_OPEN_LEN];
+  p[0] = o.seq;
+  put32(p + 1, o.deckHash);
+  p[5] = o.combined ? 1 : 0;
+  p[6] = o.language;
+  return encode(Type::AnkiOpen, p, sizeof(p), out);
+}
+
+inline bool decodeAnkiOpen(const Frame& f, AnkiOpen& o) {
+  if (f.type != Type::AnkiOpen || f.len != ANKI_OPEN_LEN || f.payload[5] > 1) return false;
+  o.seq = f.payload[0];
+  o.deckHash = get32(f.payload + 1);
+  o.combined = f.payload[5] != 0;
+  o.language = f.payload[6];
   return true;
 }
 

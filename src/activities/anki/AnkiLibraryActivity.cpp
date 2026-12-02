@@ -9,6 +9,9 @@
 #include "CrossPointSettings.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#ifdef UNITLINK_ESPNOW
+#include "util/UnitLinkService.h"
+#endif
 
 namespace fui = freeink::ui;
 
@@ -17,6 +20,13 @@ AnkiLibraryActivity::AnkiLibraryActivity(GfxRenderer& renderer, MappedInputManag
 
 void AnkiLibraryActivity::onEnter() {
   ready = storage.initialize() && storage.discover();
+  // One pairing for reading and Anki (home screen): a paired unit studies on its side, an unpaired one alone.
+  mode = AnkiStudyActivity::Mode::Single;
+#ifdef UNITLINK_ESPNOW
+  unitlink::Role side;
+  if (UnitLinkService::pairedSide(side))
+    mode = side == unitlink::Role::Left ? AnkiStudyActivity::Mode::Left : AnkiStudyActivity::Mode::Right;
+#endif
   storage.newCardsPerDay = SETTINGS.ankiNewCardLimit();
   uint32_t totals[anki::LANGUAGE_COUNT]{};
   for (size_t i = 0; i < storage.deckCount; ++i) {
@@ -45,32 +55,34 @@ void AnkiLibraryActivity::onEnter() {
     rows[row].value = counts[row].data();
     rows[row].actionValue = row;
   }
-#ifdef UNITLINK_ESPNOW
-  const size_t modeRow = storage.deckCount + combinedCount;
-  rows[modeRow].label = tr(STR_ANKI_LINK_MODE);
-  switch (mode) {
-    case AnkiStudyActivity::Mode::Single:
-      rows[modeRow].value = tr(STR_ANKI_LINK_SINGLE);
-      break;
-    case AnkiStudyActivity::Mode::Left:
-      rows[modeRow].value = tr(STR_ANKI_LINK_LEFT);
-      break;
-    case AnkiStudyActivity::Mode::Right:
-      rows[modeRow].value = tr(STR_ANKI_LINK_RIGHT);
-      break;
-  }
-  rows[modeRow].actionValue = modeRow;
-#endif
   UiListActivity::onEnter();
+}
+
+void AnkiLibraryActivity::loop() {
+  if (autoOpen) {
+    autoOpen = false;
+    int index = -1;
+    if (ready && autoCombined) {
+      for (size_t c = 0; c < combinedCount; ++c)
+        if (static_cast<uint8_t>(combinedLanguages[c]) == autoLanguage) index = static_cast<int>(storage.deckCount + c);
+    } else if (ready) {
+      for (size_t d = 0; d < storage.deckCount; ++d)
+        if (storage.decks[d].fingerprint == autoDeckHash) index = static_cast<int>(d);
+    }
+    if (index >= 0) {
+      followed = true;  // opened by the other unit: it is already in Anki, nothing to send back
+      activateIndex(index);
+      followed = false;
+      return;
+    }
+    LOG_ERR("ANKI", "The left unit's deck is not on this SD card");
+  }
+  UiListActivity::loop();
 }
 
 int AnkiLibraryActivity::listCount() const {
   if (!ready || !storage.deckCount) return 0;
-  return storage.deckCount + combinedCount
-#ifdef UNITLINK_ESPNOW
-         + 1
-#endif
-      ;
+  return storage.deckCount + combinedCount;
 }
 const char* AnkiLibraryActivity::headerTitle() const { return tr(STR_ANKI); }
 
@@ -115,30 +127,16 @@ void AnkiLibraryActivity::drawFooter() {
 
 void AnkiLibraryActivity::activateIndex(int index) {
   if (index < 0 || index >= listCount()) return;
-#ifdef UNITLINK_ESPNOW
-  if (index == static_cast<int>(storage.deckCount + combinedCount)) {
-    RenderLock lock;
-    switch (mode) {
-      case AnkiStudyActivity::Mode::Single:
-        mode = AnkiStudyActivity::Mode::Left;
-        rows[index].value = tr(STR_ANKI_LINK_LEFT);
-        break;
-      case AnkiStudyActivity::Mode::Left:
-        mode = AnkiStudyActivity::Mode::Right;
-        rows[index].value = tr(STR_ANKI_LINK_RIGHT);
-        break;
-      case AnkiStudyActivity::Mode::Right:
-        mode = AnkiStudyActivity::Mode::Single;
-        rows[index].value = tr(STR_ANKI_LINK_SINGLE);
-        break;
-    }
-    requestUpdate();
-    return;
-  }
-#endif
   app.clearTapFlash();
   const bool combined = index >= static_cast<int>(storage.deckCount);
   const auto language = combined ? combinedLanguages[index - storage.deckCount] : storage.decks[index].language;
+#ifdef UNITLINK_ESPNOW
+  // The other unit follows into the same deck, whichever side starts (sent on the reading link, which then steps
+  // aside for the study).
+  if (mode != AnkiStudyActivity::Mode::Single && !followed)
+    UnitLinkService::get().sendAnkiOpen(combined ? 0 : storage.decks[index].fingerprint, combined,
+                                        static_cast<uint8_t>(language));
+#endif
   if (auto activity =
           makeUniqueNoThrow<AnkiStudyActivity>(renderer, mappedInput, storage, index, combined, language, mode)) {
     startActivityForResult(std::move(activity), [this](const ActivityResult&) {

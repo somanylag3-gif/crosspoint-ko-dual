@@ -1,20 +1,18 @@
 #pragma once
-// CrossPoint KO Dual: merging Anki progress that two units studied separately, over a UnitLink session.
-// See docs/ko-dual/anki-dual-design.md ("journal exchange").
+// CrossPoint KO Dual: bringing the right unit's Anki progress to the left unit's, over a UnitLink session. The left
+// unit decides: its records are the ones both units keep. See docs/ko-dual/anki-dual-design.md ("journal exchange").
 //
 // When the units link for dual study, the left unit runs a JournalSync before the first card:
-//   1. Pull: it asks the right unit for its journal entries it has not applied yet (peer marks), a window at a time,
-//      and applies each with AnkiStorage::applyRemote(). Merged results go to the right unit as AnkiCommits.
+//   1. Pull: it asks the right unit for its journal entries it has not seen yet (peer marks), a window at a time. Each
+//      names a card the right unit studied on its own: the left unit sends its own record of that card back (or a
+//      reset, for a card it never studied), so the right unit's own study of it is undone.
 //   2. Push: it sends the right unit the current state of every card in its own journal since the right unit last
 //      stored them.
 //   3. Finish: once the right unit has stored all of them (storage-confirmed commits), it sends the new marks
 //      (ANKI_COMMIT_MARKS) and, once those are stored too, saves its own.
 // The right unit answers journal requests with serveJournal() and stores commits with storeCommit().
 //
-// Interrupted syncs resume from the saved marks. The pull position is saved every JOURNAL_WINDOW entries, so after a
-// power cut at most that many entries are applied again: harmless for Adopted ones (Skipped the second time); a Merged
-// one would count its rating twice (documented limit).
-
+// Interrupted syncs resume from the saved marks; an entry handled twice sends the same record again (harmless).
 #include <UnitLinkSession.h>
 
 #include <cstdint>
@@ -40,10 +38,12 @@ class JournalSync {
   uint32_t pullTotal() const { return knowTotal ? peerTotal : 0; }
   uint32_t pushed() const { return nextPush - 1; }
   uint32_t pushTotal() const { return pushTo; }
-  uint32_t merged() const { return mergedCount; }
+  // The right unit's own entries put back to this unit's record (the left unit decides).
+  uint32_t replaced() const { return replacedCount; }
 
  private:
   bool push(const ReviewState& state, uint32_t fingerprint, bool combined, uint32_t nowMs);
+  bool pushReset(uint64_t id, uint32_t fingerprint, bool combined, uint32_t nowMs);
   void pullStep(uint32_t nowMs);
   void pushStep(uint32_t nowMs);
   void finishStep(uint32_t nowMs);
@@ -62,8 +62,8 @@ class JournalSync {
   uint32_t nextPush = 1;  // own journal position being pushed
   uint32_t pushTo = 0;    // own journal size when the sync started
   bool marksSent = false;
-  uint32_t mergedCount = 0;
-  // A Merged result that did not fit in the commit queue yet.
+  uint32_t replacedCount = 0;
+  // A record for the right unit that did not fit in the commit queue yet.
   bool holdPending = false;
   unitlink::AnkiCommit hold;
 };

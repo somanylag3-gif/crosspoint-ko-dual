@@ -489,6 +489,44 @@ TEST(UnitLinkAnkiTest, PressFromOldDisplayedCardCannotActOnNewCard) {
   EXPECT_EQ(action, AnkiAction::Reveal);
 }
 
+// The right unit presses twice quickly on the same card: the second press still carries the view it had before the
+// left unit's update arrived, and it counts. A press made on an earlier card does not.
+TEST(UnitLinkAnkiTest, QuickSecondPressOnTheSameCardCountsButNotOnTheNextCard) {
+  Rig r;
+  r.startBoth();
+  r.run(300);
+  AnkiCard card;
+  card.deckHash = 7;
+  card.cardId = 100;
+  card.day = 20000;
+  card.face = AnkiFace::Answer;
+  ASSERT_TRUE(r.left.publishAnkiCard(card, r.now));
+  r.run(300);
+  AnkiCard seen;
+  ASSERT_TRUE(r.right.takeAnkiCard(seen));
+  // The left unit shows a new view of the same card (a rating picked), which has not reached the right unit yet.
+  r.l2r.lossPercent = 100;
+  card.flags = ANKI_AGAIN_SELECTED;
+  ASSERT_TRUE(r.left.publishAnkiCard(card, r.now));
+  ASSERT_TRUE(r.right.sendAnkiKey(AnkiAction::Again, r.now));  // pressed on the older view
+  r.run(100);
+  AnkiAction action;
+  ASSERT_TRUE(r.left.takeAnkiKey(action));
+  EXPECT_EQ(action, AnkiAction::Again);
+  // The next card, again not yet on the right unit: a press made on the previous card is dropped.
+  AnkiCard next = card;
+  next.cardId = 101;
+  next.flags = 0;
+  next.face = AnkiFace::Question;
+  ASSERT_TRUE(r.left.publishAnkiCard(next, r.now));
+  r.run(100);  // lets the earlier key's resends settle
+  while (r.left.takeAnkiKey(action)) {
+  }
+  ASSERT_TRUE(r.right.sendAnkiKey(AnkiAction::Good, r.now));
+  r.run(100);
+  EXPECT_FALSE(r.left.takeAnkiKey(action));
+}
+
 TEST(UnitLinkAnkiTest, SessionTokenAndRatingFeedbackReachThePeer) {
   Rig r;
   auto leftConfig = r.cfg(Role::Left);

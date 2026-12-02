@@ -4,8 +4,11 @@
 #include <GfxRenderer.h>
 #include <HalFrontlight.h>
 #include <HalStorage.h>
+#include <I18n.h>
 #include <Logging.h>
 #include <esp_attr.h>
+#include <esp_random.h>
+#include <esp_rtc_time.h>
 #include <strings.h>
 
 #include <algorithm>
@@ -118,6 +121,7 @@ bool UnitLinkService::start(unitlink::Role role, GfxRenderer& renderer, bool rem
   if (!link.begin(role)) return false;
   owner = true;
   gfx = &renderer;
+  droppedAtLastCheck = 0;  // the radio counts from zero again
   if (remember && !APP_STATE.linkPeer.empty()) {
     // A pairing started from the Link screen is a new pairing, not the saved one.
     APP_STATE.linkPeer.clear();
@@ -135,6 +139,10 @@ bool UnitLinkService::start(unitlink::Role role, GfxRenderer& renderer, bool rem
   config.bookId = 0;
   config.layoutHash = layoutHashFor(renderer);
   config.display = currentDisplay();
+  config.board = BoardConfig::isX4Pro()                           ? unitlink::BOARD_X4_PRO
+                 : BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4 ? unitlink::BOARD_X4
+                                                                 : unitlink::BOARD_UNKNOWN;
+  config.sessionToken = esp_random() | 1u;  // the peer tells a restart of this unit from a link that only dropped
   announcedLayoutHash = config.layoutHash;
   session.start(config, millis());
   return true;
@@ -434,11 +442,50 @@ void UnitLinkService::tick() {
   if (!running() || ending) return;
   const unsigned long now = millis();
   session.update(now);
+  if (const uint8_t key = static_cast<uint8_t>(session.status()) | (session.incompatibleReasons() << 3);
+      key != loggedStatusKey) {
+    loggedStatusKey = key;
+    LOG_INF("LINK", "Status %d, reasons 0x%02x, rx %u B, tx %u B", static_cast<int>(session.status()),
+            session.incompatibleReasons(), static_cast<unsigned>(link.bytesReceived()),
+            static_cast<unsigned>(link.bytesSent()));
+  }
+  // CrossPoint KO Dual: what the link is doing, every 10 s, so a pair that stopped talking can be read from the log.
+  constexpr unsigned long DIAG_MS = 10000;
+  if (now - diagAtMs >= DIAG_MS) {
+    diagAtMs = now;
+    LOG_INF("LINK", "Diag: status %d reasons 0x%02x lock %s heard %lus ago rx %u tx %u dropped %u fails %u down %d",
+            static_cast<int>(session.status()), session.incompatibleReasons(),
+            link.peerLocked() ? APP_STATE.linkPeer.c_str() : "-",
+            static_cast<unsigned long>((now - session.lastHeardMs()) / 1000),
+            static_cast<unsigned>(link.bytesReceived()), static_cast<unsigned>(link.bytesSent()),
+            static_cast<unsigned>(link.packetsDropped()), static_cast<unsigned>(link.sendFailures()),
+            link.radioDown() ? 1 : 0);
+  }
+  // Locked to an address that no longer answers while other packets keep arriving (a unit that was swapped, or a lock
+  // saved from an earlier pairing): drop the lock, so the unit that is calling now becomes the partner.
+  {
+    constexpr unsigned long STALE_LOCK_MS = 15000;
+    const bool silent = session.status() != unitlink::Status::Linked && now - session.lastHeardMs() >= STALE_LOCK_MS;
+    const uint32_t dropped = link.packetsDropped();
+    if (link.peerLocked() && silent && dropped > droppedAtLastCheck + 5) {
+      LOG_INF("LINK", "Locked peer %s silent, others calling: lock released", APP_STATE.linkPeer.c_str());
+      link.unlockPeer();
+      APP_STATE.linkPeer.clear();
+      APP_STATE.saveToFile();  // the next partner found is locked and saved again below
+    }
+    if (!silent || !link.peerLocked()) droppedAtLastCheck = dropped;
+  }
   // Text settings changed anywhere (Settings, not only the reader menu): a moved layout hash makes the peer check
   // again, before a book is open too.
   if (gfx && now - layoutCheckMs >= 1000) {
     layoutCheckMs = now;
     syncLayout(*gfx);
+  }
+  // CrossPoint KO Dual: say once whom this unit linked with ("linked with X4 Pro").
+  if (!linkAnnounced && session.status() == unitlink::Status::Linked) announceLink();
+  if (announceClearAtMs && now >= announceClearAtMs) {
+    announceClearAtMs = 0;
+    activityManager.requestUpdate();  // the screen draws over the popup
   }
   if (const uint8_t key = statusKey(); key != pendingKey) {
     pendingKey = key;
@@ -517,6 +564,8 @@ void UnitLinkService::tick() {
     SETTINGS.saveToFile();
   }
 
+  // The study's goodbye cannot end this link: an End names the session it ends (UnitLinkSession, Type::End). A time
+  // window after Anki used to stand in for that and swallowed a real end pressed right after leaving Anki.
   if (session.takeEndRequest()) {
     LOG_INF("LINK", "The other unit ended the link");
     endAndRestart(/*tellPeer=*/false);
@@ -532,6 +581,12 @@ void UnitLinkService::tick() {
 
   std::string path;
   if (session.takeBookRequest(path) && !receiving) openRequestedBook(path);
+  unitlink::AnkiOpen ankiOpen;
+  if (session.takeAnkiOpen(ankiOpen)) {
+    LOG_INF("LINK", "Following the other unit into Anki");
+    activityManager.goToAnki(ankiOpen.deckHash, ankiOpen.combined, ankiOpen.language);
+    return;
+  }
 
   uint8_t blob[unitlink::LAYOUT_BLOB_LEN];
   if (session.takeLayout(blob)) applyRemoteLayout(blob);
@@ -646,9 +701,81 @@ void UnitLinkService::openRequestedBook(const std::string& path) {
   activityManager.goToReader(path);
 }
 
+bool UnitLinkService::pairedSide(unitlink::Role& role) {
+  if (!HalLink::isSupported() || APP_STATE.linkSide == 0) return false;
+  role = APP_STATE.linkSide == 1 ? unitlink::Role::Left : unitlink::Role::Right;
+  return true;
+}
+
+void UnitLinkService::sendAnkiOpen(const uint32_t deckHash, const bool combined, const uint8_t language) {
+  if (!running() || session.status() != unitlink::Status::Linked) return;
+  unitlink::AnkiOpen open;
+  open.seq = ++ankiOpenSeq;
+  open.deckHash = deckHash;
+  open.combined = combined;
+  open.language = language;
+  for (int i = 0; i < 3; i++) {
+    session.sendAnkiOpen(open);
+    link.flush();
+    delay(30);
+  }
+  LOG_INF("LINK", "Other unit asked to follow into Anki");
+}
+
+bool UnitLinkService::suspendForAnki() {
+  if (!running() || ending) return false;
+  server.cancel();
+  if (serveFile.isOpen()) serveFile.close();
+  session.stop();
+  link.end();
+  owner = false;
+  currentBookId = 0;
+  currentBookPath.clear();
+  suspended = true;
+  LOG_INF("LINK", "Reading link paused for Anki");
+  return true;
+}
+
+void UnitLinkService::resumeAfterAnki(GfxRenderer& renderer) {
+  if (!suspended) return;
+  suspended = false;
+  unitlink::Role role;
+  if (!pairedSide(role)) return;
+  if (start(role, renderer, false)) {
+    LOG_INF("LINK", "Reading link resumed after Anki");
+  } else {
+    LOG_ERR("LINK", "Reading link could not resume after Anki");
+  }
+}
+
+namespace {
+constexpr uint32_t END_TRACE_MAGIC = 0x454E4454;
+RTC_NOINIT_ATTR uint32_t endTraceMagic;
+constexpr const char* END_TRACE_PATH = "/.crosspoint/linkend.log";
+}  // namespace
+
+void UnitLinkService::traceEnd(const char* step) {
+  std::string text;
+  Storage.readFileToString("LINK", END_TRACE_PATH, 4096, text);
+  if (text.size() > 3000) text.erase(0, text.size() - 2000);  // keep the latest ends
+  char line[64];
+  snprintf(line, sizeof(line), "%llu %s\n", static_cast<unsigned long long>(esp_rtc_get_time_us() / 1000), step);
+  text += line;
+  Storage.writeFile(END_TRACE_PATH, String(text.c_str()));
+  LOG_INF("LINK", "End trace: %s", line);
+}
+
+void UnitLinkService::traceBoot(const char* step, const bool last) {
+  if (endTraceMagic != END_TRACE_MAGIC) return;
+  traceEnd(step);
+  if (last) endTraceMagic = 0;
+}
+
 void UnitLinkService::endAndRestart(bool tellPeer) {
   if (ending) return;
   ending = true;
+  traceEnd(tellPeer ? "end: pressed here" : "end: asked by the other unit");
+  endTraceMagic = END_TRACE_MAGIC;
   const auto status = session.status();
   if (tellPeer && (status == unitlink::Status::Linked || status == unitlink::Status::Lost)) {
     // The peer ends its link too. Nothing confirms this, so it goes out three times before this unit restarts.
@@ -658,14 +785,31 @@ void UnitLinkService::endAndRestart(bool tellPeer) {
       delay(30);
     }
   }
+  traceEnd("end: told the other unit");
   APP_STATE.linkSide = 0;  // USB only comes back if the link does not start again at boot
   APP_STATE.linkPeer.clear();
   link.unlockPeer();
   APP_STATE.saveToFile();
   session.stop();
-  link.end();
+  traceEnd("end: restarting");
+  // No link.end(): the restart below takes the radio down with everything else. Taking it down by hand first (Wi-Fi
+  // stop and deinit) sometimes kept the left unit frozen for a long while before it came back.
   owner = false;
-  silentRestartToSettings();
+  silentRestartSkippingShutdown();  // home, where the pairing is started and ended
+}
+
+void UnitLinkService::announceLink() {
+  linkAnnounced = true;
+  if (!gfx) return;
+  StrId text = StrId::STR_LINK_WITH_UNIT;
+  if (session.peerBoard() == unitlink::BOARD_X4) text = StrId::STR_LINK_WITH_X4;
+  if (session.peerBoard() == unitlink::BOARD_X4_PRO) text = StrId::STR_LINK_WITH_X4_PRO;
+  LOG_INF("LINK", "Linked with %s", I18N.get(text));
+  {
+    RenderLock lock;
+    GUI.drawPopup(*gfx, I18N.get(text));
+  }
+  announceClearAtMs = millis() + 2500;
 }
 
 bool UnitLinkService::blocksWifi(GfxRenderer& renderer) {

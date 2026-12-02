@@ -20,6 +20,7 @@
 #include "components/HeaderBackTapTarget.h"
 #include "home/CrashActivity.h"
 #include "home/FileBrowserActivity.h"
+#include "anki/AnkiLibraryActivity.h"
 #include "home/HomeActivity.h"
 #include "library/LibraryListActivity.h"
 #include "network/CrossPointWebServerActivity.h"
@@ -297,6 +298,16 @@ void ActivityManager::goToLibrary() {
     LOG_ERR("ACT", "OOM: library activity");
     return;
   }
+  replaceActivity(std::move(activity));
+}
+
+void ActivityManager::goToAnki(const uint32_t deckHash, const bool combined, const uint8_t language) {
+  auto activity = makeUniqueNoThrow<AnkiLibraryActivity>(renderer, mappedInput);
+  if (!activity) {
+    LOG_ERR("ACT", "OOM: Anki library");
+    return;
+  }
+  activity->openOnEnter(deckHash, combined, language);
   replaceActivity(std::move(activity));
 }
 

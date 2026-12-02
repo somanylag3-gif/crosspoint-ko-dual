@@ -90,6 +90,8 @@ class ActivityManager {
   void goToSettings(SettingsSection openSection = SettingsSection::End);
   void goToFileBrowser(std::string path = {});
   void goToLibrary();
+  // CrossPoint KO Dual: the right unit follows the left one into Anki, straight onto this deck.
+  void goToAnki(uint32_t deckHash, bool combined, uint8_t language);
   void goToBrowser();
   void goToPlugins(bool showOpds);
   void goToReader(std::string path, bool allowFastInitialRefresh = false);

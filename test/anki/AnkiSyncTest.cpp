@@ -72,6 +72,12 @@ void study(Unit& u, uint64_t id, int32_t day, Rating rating) {
 struct Marks {
   uint32_t received, sent;
 };
+bool missing(Unit& u, uint64_t id) {
+  u.use();
+  ReviewState s;
+  return u.store.load(u.store.decks[0].id, false, id, s) == LoadResult::Missing;
+}
+
 Marks marksOf(Unit& u, uint32_t peer) {
   u.use();
   Marks m{};
@@ -157,52 +163,47 @@ int main(int argc, char** argv) {
   const uint64_t A = ids[0], B = ids[1], C = ids[2], D = ids[3], E = ids[4];
 
   // Studied separately. B (right unit) studies A, B (Again then Good the same day) and C; A (left unit) studies C
-  // (both units: a conflict) and D.
+  // (both units) and D.
   study(b, A, 200, Rating::Good);
   study(b, B, 200, Rating::Again);
   study(b, B, 200, Rating::Good);
   study(b, C, 201, Rating::Good);
   study(a, C, 201, Rating::Again);
   study(a, D, 201, Rating::Good);
-  const auto bA = stateBytes(b, A), bB = stateBytes(b, B), aD = stateBytes(a, D);
+  const auto aC = stateBytes(a, C), aD = stateBytes(a, D);
 
-  // First link: A leads.
+  // First link: A leads, and A decides. B's own study goes back to A's records: A and B, which A never studied, are new
+  // again on B; C is A's; D comes over from A. A itself is unchanged.
   auto first = link(a, b);
-  assert(first.pulled() == 4 && first.pullTotal() == 4 && first.pushed() == 2 && first.merged() == 1);
-  // Cards only one unit studied: identical on both, bit for bit the studying unit's result.
-  assert(stateBytes(a, A) == bA && stateBytes(b, A) == bA);
-  assert(stateBytes(a, B) == bB && stateBytes(b, B) == bB);
+  assert(first.pulled() == 4 && first.pullTotal() == 4 && first.pushed() == 2 && first.replaced() == 4);
+  assert(missing(b, A) && missing(b, B) && missing(a, A) && missing(a, B));
+  assert(stateBytes(a, C) == aC && stateBytes(b, C) == aC);
   assert(stateBytes(a, D) == aD && stateBytes(b, D) == aD);
-  // The conflict: both evaluations count, and both units hold the same merged state.
-  assert(stateOf(a, C).reviews == 2 && stateOf(a, C).lapses == 1);
-  assert(stateBytes(a, C) == stateBytes(b, C));
   // Marks: each unit knows what the other holds.
   Marks ma = marksOf(a, b.store.deviceId()), mb = marksOf(b, a.store.deviceId());
   assert(ma.received == 4 && ma.sent == 2);
   assert(mb.received == 2 && mb.sent == 4);
 
   // Linking again at once changes nothing.
-  const auto before = std::vector<std::vector<uint8_t>>{stateBytes(a, C), stateBytes(b, C)};
   auto second = link(a, b);
-  assert(second.pulled() == 4 && second.pushed() == 2 && second.merged() == 0);
-  assert(stateBytes(a, C) == before[0] && stateBytes(b, C) == before[1]);
+  assert(second.pulled() == 4 && second.pushed() == 2 && second.replaced() == 0);
+  assert(stateBytes(a, C) == aC && stateBytes(b, C) == aC);
 
-  // Roles swapped: B leads now. Nothing B already holds is pulled back and applied again (no double counting).
+  // Roles swapped: B leads now. Both already hold the same records: nothing changes.
   auto swapped = link(b, a);
-  assert(swapped.merged() == 0);
-  assert(stateOf(a, C).reviews == 2 && stateOf(b, C).reviews == 2);
-  assert(stateOf(b, B).reviews == 2 && stateOf(a, B).reviews == 2);
+  assert(swapped.replaced() == 0);
+  assert(stateBytes(a, C) == aC && stateBytes(b, C) == aC && missing(a, A) && missing(b, B));
 
-  // More separate study, then a sync over a lossy cable.
+  // More separate study, then a sync over a lossy cable. A leads: its A comes over; B's E (never studied by A) is new
+  // again on B and B's D goes back to A's.
   study(a, A, 205, Rating::Again);
   study(b, E, 205, Rating::Good);
   study(b, D, 206, Rating::Good);
   auto lossy = link(a, b, 5);  // every fifth frame each way is lost
-  assert(stateBytes(a, A) == stateBytes(b, A) && stateBytes(a, D) == stateBytes(b, D) &&
-         stateBytes(a, E) == stateBytes(b, E));
-  assert(stateOf(a, A).reviews == 2 && stateOf(b, D).reviews == 2 && stateOf(a, E).reviews == 1);
-  assert(lossy.merged() == 0);  // A was studied only by A since the last sync, D and E only by B
-
+  assert(lossy.replaced() == 2);
+  assert(stateBytes(a, A) == stateBytes(b, A) && stateBytes(a, D) == stateBytes(b, D) && stateBytes(b, D) == aD);
+  assert(missing(a, E) && missing(b, E));
+  assert(stateOf(a, A).reviews == 1 && stateOf(b, D).reviews == 1);
   // Dual study after the sync: each left commit names its journal entry, so the right unit's marks follow.
   {
     CableEnd l, r;
@@ -236,7 +237,7 @@ int main(int argc, char** argv) {
     for (Rating rating : {Rating::Again, Rating::Good}) {  // the same card twice in one session
       a.use();
       ReviewState prior, next;
-      assert(a.store.load(a.store.decks[0].id, false, B, prior) == LoadResult::Valid);
+      assert(a.store.load(a.store.decks[0].id, false, C, prior) == LoadResult::Valid);
       assert(schedule(prior, 207, rating, next) && a.store.commit(a.store.decks[0].id, false, prior, next));
       uint32_t seq = 0;
       assert(a.store.appendJournal(0, false, 207, rating, prior, next, &seq) && seq);
@@ -250,10 +251,10 @@ int main(int argc, char** argv) {
       assert(marksOf(b, a.store.deviceId()).received == seq);
     }
   }
-  assert(stateBytes(a, B) == stateBytes(b, B) && stateOf(b, B).reviews == 4);
+  assert(stateBytes(a, C) == stateBytes(b, C) && stateOf(b, C).reviews == 3);
   // B leads next: A's dual-study entries are already held, so they are not applied a second time.
   auto afterDual = link(b, a);
-  assert(afterDual.merged() == 0 && stateOf(a, B).reviews == 4 && stateOf(b, B).reviews == 4);
+  assert(afterDual.replaced() == 0 && stateOf(a, C).reviews == 3 && stateOf(b, C).reviews == 3);
 
   // A deck only one SD card holds: its entries are skipped, not fatal.
   study(b, A, 210, Rating::Good);
@@ -261,7 +262,18 @@ int main(int argc, char** argv) {
   a.use();
   assert(a.store.discover() && a.store.deckCount == 1);
   link(a, b);
-  std::puts(
-      "PASS: journal sync over two SD roots: separate study, exact adoption, conflict merge, marks, repeat, role swap, "
+  // An empty marks file (left by a first save that could not write, before the fix) reads as "never synced", and the
+  // next save writes both slots.
+  {
+    b.use();
+    const auto empty = b.root / "Anki/sync/peers/0c0ffee0.bin";
+    std::filesystem::create_directories(empty.parent_path());
+    { std::FILE* f = std::fopen(empty.string().c_str(), "wb"); assert(f); std::fclose(f); }
+    uint32_t r = 9, s = 9;
+    assert(b.store.loadPeer(0x0C0FFEE0, r, s) && r == 0 && s == 0);
+    assert(b.store.savePeer(0x0C0FFEE0, 3, 4));
+    assert(b.store.loadPeer(0x0C0FFEE0, r, s) && r == 3 && s == 4);
+  }  std::puts(
+      "PASS: journal sync over two SD roots: the left unit decides (right study undone, left study copied), marks, repeat, role swap, "
       "lossy cable, dual-study marks, missing deck");
 }

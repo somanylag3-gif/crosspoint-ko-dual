@@ -24,7 +24,7 @@ void JournalSync::begin(AnkiStorage& storage, unitlink::Session& session, uint32
   store = &storage;
   link = &session;
   peer = session.peerUnitId();
-  mergedCount = 0;
+  replacedCount = 0;
   holdPending = false;
   marksSent = false;
   knowTotal = false;
@@ -53,10 +53,19 @@ void JournalSync::begin(AnkiStorage& storage, unitlink::Session& session, uint32
 }
 
 bool JournalSync::push(const ReviewState& state, uint32_t fingerprint, bool combined, uint32_t nowMs) {
-  // hold.journalSeq is set by the caller (0 for a merged result).
+  // hold.journalSeq is set by the caller (0 for a record sent back for the right unit's own entry).
   hold.deckHash = fingerprint;
   hold.flags = combined ? unitlink::ANKI_COMBINED : 0;
   encodeState(state, hold.state);
+  holdPending = !link->sendAnkiCommit(hold, nowMs);
+  return !holdPending;
+}
+
+bool JournalSync::pushReset(uint64_t id, uint32_t fingerprint, bool combined, uint32_t nowMs) {
+  hold.deckHash = fingerprint;
+  hold.flags = static_cast<uint8_t>((combined ? unitlink::ANKI_COMBINED : 0) | unitlink::ANKI_COMMIT_RESET);
+  std::memset(hold.state, 0, sizeof(hold.state));
+  for (int i = 0; i < 8; ++i) hold.state[8 + i] = static_cast<uint8_t>(id >> (8 * i));
   holdPending = !link->sendAnkiCommit(hold, nowMs);
   return !holdPending;
 }
@@ -100,21 +109,28 @@ void JournalSync::pullStep(uint32_t nowMs) {
       progress = true;
       continue;
     }
-    MergeResult result;
-    ReviewState stored;
-    if (!store->applyRemote(entry, result, stored)) {
-      LOG_ERR("ANKI", "Journal sync: SD write failed at entry %lu; asking again", static_cast<unsigned long>(seq));
+    // The left unit decides: a card the right unit studied on its own goes back to this unit's record of it (or to
+    // none, a card this unit never studied). Nothing of the right unit's study is taken over.
+    CardRef ref;
+    ReviewState mine;
+    if (!store->findCard(entry.fingerprint, entry.after.cardId, ref)) {
+      nextPull++;  // a deck this SD card does not hold
+      progress = true;
+      continue;
+    }
+    const auto loaded = store->load(store->decks[ref.deck].id, entry.combined, entry.after.cardId, mine);
+    if (loaded == LoadResult::Error) {
+      LOG_ERR("ANKI", "Journal sync: own progress of entry %lu unreadable; asking again", static_cast<unsigned long>(seq));
       break;  // the same entry is asked for again
     }
-    if (result == MergeResult::Rejected)
-      LOG_ERR("ANKI", "Journal sync: entry %lu does not apply here; skipped", static_cast<unsigned long>(seq));
     nextPull++;
     progress = true;
-    // The right unit already holds its own results (Adopted, Skipped); a Merged one is new to it.
-    if (result == MergeResult::Merged) {
-      mergedCount++;
-      hold.journalSeq = 0;
-      push(stored, entry.fingerprint, entry.combined, nowMs);
+    replacedCount++;
+    hold.journalSeq = 0;
+    if (loaded == LoadResult::Valid) {
+      push(mine, entry.fingerprint, entry.combined, nowMs);
+    } else {
+      pushReset(entry.after.cardId, entry.fingerprint, entry.combined, nowMs);
     }
   }
   // Save the pull position every window, so a power cut repeats at most that many entries.
@@ -171,8 +187,8 @@ void JournalSync::finishStep(uint32_t nowMs) {
     currentPhase = Phase::Failed;
     return;
   }
-  LOG_INF("ANKI", "Journal sync done: applied %lu (merged %lu), pushed %lu", static_cast<unsigned long>(nextPull - 1),
-          static_cast<unsigned long>(mergedCount), static_cast<unsigned long>(pushTo));
+  LOG_INF("ANKI", "Journal sync done: right entries %lu (put back %lu), pushed %lu", static_cast<unsigned long>(nextPull - 1),
+          static_cast<unsigned long>(replacedCount), static_cast<unsigned long>(pushTo));
   currentPhase = Phase::Done;
 }
 
@@ -206,7 +222,15 @@ StoreResult storeCommit(AnkiStorage& storage, const unitlink::AnkiCommit& commit
   }
   CardRef ref;
   StoreResult result = StoreResult::Stored;
-  if (!storage.findCard(commit.deckHash, read64(commit.state + 8), ref)) {
+  if (commit.flags & unitlink::ANKI_COMMIT_RESET) {
+    // The left unit has no progress for this card: neither does this unit after it.
+    if (!storage.findCard(commit.deckHash, read64(commit.state + 8), ref)) {
+      result = StoreResult::Skipped;
+    } else if (!storage.removeRemote(commit.deckHash, commit.flags & unitlink::ANKI_COMBINED,
+                                     read64(commit.state + 8))) {
+      return StoreResult::Failed;
+    }
+  } else if (!storage.findCard(commit.deckHash, read64(commit.state + 8), ref)) {
     LOG_ERR("ANKI", "Remote progress for a deck this SD card does not hold; skipped");
     result = StoreResult::Skipped;
   } else if (!storage.installRemote(commit.deckHash, commit.flags & unitlink::ANKI_COMBINED, commit.state)) {

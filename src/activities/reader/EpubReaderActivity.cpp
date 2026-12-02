@@ -1580,6 +1580,11 @@ bool EpubReaderActivity::pageTurn(bool isForwardTurn) {
     } else if (currentSpineIndex + 1 < epub->getSpineItemsCount()) {
       RenderLock lock;
       nextPageNumber = 0;
+      // Linked: the right unit already showed the next chapter's first page when this one ended on the left unit.
+      if (linkLeader() && !section->isBuilding() && section->currentPage >= section->pageCount - 1) {
+        nextPageNumber = 1;
+        linkShiftNext = 1;
+      }
       currentSpineIndex++;
       section.reset();
       lastPageTurnTime = millis();
@@ -1591,6 +1596,17 @@ bool EpubReaderActivity::pageTurn(bool isForwardTurn) {
       return true;
     }
   } else {
+    // Linked, a chapter that goes on from page 1: its page 0 belongs to the previous chapter's last spread.
+    if (linkLeader() && section->currentPage - step < linkShift && currentSpineIndex > 0) {
+      RenderLock lock;
+      linkBackMode = static_cast<int8_t>(linkShift);
+      nextPageNumber = 0;
+      pendingPageJump = std::numeric_limits<uint16_t>::max();
+      currentSpineIndex--;
+      section.reset();
+      lastPageTurnTime = millis();
+      return true;
+    }
     if (section->currentPage > 0) {
       section->currentPage = std::max(0, section->currentPage - step);
       lastPageTurnTime = millis();
@@ -1696,7 +1712,13 @@ void EpubReaderActivity::serviceLink() {
       session.sendGoto(syncJump, millis());
     }
     unitlink::PageState remote;
-    if (session.takeRemote(remote) && remote.spine < epub->getSpineItemsCount()) {
+    // The left unit's position repeated while this unit already shows the next chapter's first page beside it.
+    const auto alreadyBorrowed = [&] {
+      return remote.spine == borrowedFromSpine && static_cast<int>(remote.page) == borrowedFromPage &&
+             currentSpineIndex == borrowedFromSpine + 1;
+    };
+    if (session.takeRemote(remote) && remote.spine < epub->getSpineItemsCount() && !alreadyBorrowed()) {
+      borrowedFromSpine = -1;
       RenderLock lock;
       const int target = static_cast<int>(remote.page) + 1;
       if (remote.spine == currentSpineIndex && section) {
@@ -1973,6 +1995,8 @@ void EpubReaderActivity::renderBook() {
     LOG_DBG("ERS", "Loading file: %s, index: %d", filepath.c_str(), currentSpineIndex);
     section = std::unique_ptr<Section>(new Section(epub, currentSpineIndex, renderer));
     partialRebuildStartFailed = false;
+    linkShift = linkShiftNext;  // 0 unless a forward turn from a chapter ending on the left unit is loading this one
+    linkShiftNext = 0;
 
     const bool cacheLoaded = section->loadSectionFile(renderSpec);
     if (cacheLoaded) {
@@ -2176,12 +2200,42 @@ void EpubReaderActivity::renderBook() {
   // The left unit of a link shows pages (0,1), (2,3), ... with the right unit: keep its page even whatever put it here
   // (resume, jump, chapter end), and tell the right unit now, before drawing, so both units draw at the same time.
   if (linkLeader() && !followerPastEnd) {
-    if ((section->currentPage & 1) && section->currentPage > 0) section->currentPage--;
+    const int count = static_cast<int>(section->pageCount);
+    if (linkBackMode >= 0 && !section->isBuilding() && count > 0) {
+      // Back from the next chapter: show this chapter's last spread as it was met going forward.
+      if (linkBackMode == 1) {  // its last page was on this unit, the next chapter's first page beside it
+        linkShift = (count - 1) & 1;
+        section->currentPage = count - 1;
+      } else if (count >= 2) {  // its last page was on the right unit
+        linkShift = count & 1;
+        section->currentPage = count - 2;
+      } else {
+        linkShift = 0;
+        section->currentPage = 0;
+      }
+      linkBackMode = -1;
+    }
+    if (linkShift && section->currentPage < 1) {
+      section->currentPage = count > 1 ? 1 : 0;
+    } else if (section->currentPage > 0 && ((section->currentPage - linkShift) & 1)) {
+      section->currentPage--;
+    }
     noteLinkPosition();
   }
 
   renderer.clearScreen();
 
+  // CrossPoint KO Dual: the left unit shows its chapter's last page, so this unit shows the next chapter's first page
+  // (the left unit goes on from that chapter's second page) instead of a blank one.
+  if (followerPastEnd && currentSpineIndex + 1 < epub->getSpineItemsCount()) {
+    borrowedFromSpine = currentSpineIndex;
+    borrowedFromPage = section->currentPage - 1;  // the left unit's page
+    currentSpineIndex++;
+    nextPageNumber = 0;
+    section.reset();
+    requestUpdate();
+    return;
+  }
   if (followerPastEnd) {
     renderStatusBar();
     renderer.displayBuffer();
@@ -2273,8 +2327,13 @@ void EpubReaderActivity::renderBook() {
   if (auto& link = UnitLinkService::get(); link.running()) {
     shownLinkKey = link.settledStatusKey();
     // Nothing while the other unit is still being looked for: this unit reads on its own until the pair links.
-    const auto status = link.linkSession().status();
-    if (status == unitlink::Status::Lost || status == unitlink::Status::Incompatible)
+    const auto& session = link.linkSession();
+    const auto status = session.status();
+    // The other unit has no book open (it went Home, or to Anki): this one follows it out at once, so "another book is
+    // open" would only flash up on the way.
+    const bool peerLeft = status == unitlink::Status::Incompatible && session.peerBook() == 0 &&
+                          session.incompatibleReasons() == unitlink::INCOMPATIBLE_BOOK;
+    if ((status == unitlink::Status::Lost || status == unitlink::Status::Incompatible) && !peerLeft)
       GUI.drawPopup(renderer, I18N.get(link.statusMessage()));
   }
 

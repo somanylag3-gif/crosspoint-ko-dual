@@ -62,8 +62,12 @@ class AnkiStorage {
   uint32_t profileHash(int selectedDeck, bool combined, Language language) const;
   bool findCard(uint32_t fingerprint, uint64_t id, CardRef& ref);
   bool installRemote(uint32_t fingerprint, bool combined, const uint8_t* bytes);
+  // CrossPoint KO Dual (left unit decides): the left unit holds no progress for this card; drop this unit's.
+  bool removeRemote(uint32_t fingerprint, bool combined, uint64_t id);
   LoadResult calendar(ReviewState& state);
   bool confirmDate(int32_t day);
+  // The right unit studies on the left unit's day, even one before its own last day (the left unit decides).
+  bool followDate(int32_t day);
 
   // Daily new-card limit, per study profile (a single deck, or Combined study of one language), like Anki's
   // per-deck "new cards/day". Call beginDay() once the date is confirmed, before refill(). A card counts as new
@@ -121,6 +125,9 @@ class AnkiStorage {
   bool isDeferred(const CardRef& ref) const;
   bool inspectDeck(Deck& deck);
   bool hashMatches(const char* path, const char* expected);
+  // A deck that passed the full check (hashes and every record) is remembered by its hashes and file sizes.
+  static bool deckVerified(const char* key);
+  static void rememberVerified(const char* key);
   static void progressPath(char* out, size_t size, const char* deckId, bool combined, uint64_t id);
   static LoadResult loadPath(const char* path, uint64_t id, ReviewState& state, int* bestSlot = nullptr);
   bool commitPath(const char* path, const ReviewState& before, const ReviewState& after, bool remote = false);

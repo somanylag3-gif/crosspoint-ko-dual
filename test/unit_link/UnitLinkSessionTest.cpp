@@ -236,6 +236,76 @@ TEST(UnitLinkSessionTest, RestartedLeftUnitsNewPositionIsNotMistakenForAnOldOne)
   EXPECT_EQ(s.page, 3);
 }
 
+// The reading link comes back after Anki while the other unit's study still repeats its End: that End is not for the
+// reading link, which only a linked peer can end.
+TEST(UnitLinkSessionTest, EndHeardWhilePairingDoesNotEndTheLinkLater) {
+  Rig r;
+  r.right.start(r.cfg(Role::Right), r.now);
+  uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+  const size_t n = encode(Type::End, nullptr, 0, buf);  // the study's goodbye, heard before any Hello
+  r.l2r.put(buf, n);
+  r.right.update(r.now);
+  EXPECT_FALSE(r.right.isLinked());
+  r.left.start(r.cfg(Role::Left), r.now);
+  r.run(500);
+  ASSERT_TRUE(r.right.isLinked());
+  EXPECT_FALSE(r.right.takeEndRequest());
+}
+
+// An End names the session it ends: the reading link takes its partner's End however soon after linking it comes,
+// and ignores another session's goodbye (the Anki study's, from the same unit) even once linked.
+TEST(UnitLinkSessionTest, EndCarriesTheSessionTokenAndOnlyThePartnersEndCounts) {
+  Rig r;
+  Config leftCfg = r.cfg(Role::Left);
+  leftCfg.sessionToken = 0xAAAA0001;
+  Config rightCfg = r.cfg(Role::Right);
+  rightCfg.sessionToken = 0xBBBB0001;
+  r.left.start(leftCfg, r.now);
+  r.right.start(rightCfg, r.now);
+  r.run(300);
+  ASSERT_TRUE(r.right.isLinked());
+  uint8_t buf[MAX_PAYLOAD + FRAME_OVERHEAD];
+  uint8_t token[4];
+  put32(token, 0xAAAA0002);  // the left unit's Anki study session
+  r.l2r.put(buf, encode(Type::End, token, sizeof(token), buf));
+  r.run(50);
+  EXPECT_FALSE(r.right.takeEndRequest());
+  r.left.sendEnd();  // the reading link's own end
+  r.run(50);
+  EXPECT_TRUE(r.right.takeEndRequest());
+}
+
+// The restarted left unit heard the right unit first and linked at once, so every Hello the right unit hears from it
+// already says "linked": only its new session token shows that it started over.
+TEST(UnitLinkSessionTest, RestartedLeftUnitThatLinkedFirstIsKnownByItsToken) {
+  Rig r;
+  Config leftCfg = r.cfg(Role::Left);
+  leftCfg.sessionToken = 0x1111;
+  r.left.start(leftCfg, r.now);
+  r.right.start(r.cfg(Role::Right), r.now);
+  r.run(300);
+  for (uint16_t page = 10; page < 16; page++) {
+    r.left.publish(2, page, r.now);
+    r.run(300);
+  }
+  PageState s;
+  ASSERT_TRUE(r.right.takeRemote(s));
+  r.left.~Session();
+  new (&r.left) Session(r.leftEnd);
+  leftCfg.sessionToken = 0x2222;
+  r.l2r.lossPercent = 100;  // its first, unlinked Hellos never reach the right unit
+  r.left.start(leftCfg, r.now);
+  r.run(2000);
+  ASSERT_TRUE(r.left.isLinked());
+  r.l2r.lossPercent = 0;
+  r.run(2000);
+  r.left.publish(9, 3, r.now);
+  r.run(2000);
+  ASSERT_TRUE(r.right.takeRemote(s));
+  EXPECT_EQ(s.spine, 9);
+  EXPECT_EQ(s.page, 3);
+}
+
 TEST(UnitLinkSessionTest, SleepRequestReachesThePeerOnce) {
   Rig r;
   r.startBoth();

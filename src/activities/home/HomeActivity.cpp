@@ -24,6 +24,10 @@
 #include "OpdsServerStore.h"
 #include "RecentBooksStore.h"
 #include "activities/anki/AnkiLibraryActivity.h"
+#ifdef UNITLINK_ESPNOW
+#include "activities/settings/LinkActivity.h"
+#include "util/UnitLinkService.h"
+#endif
 #include "components/UITheme.h"
 #include "components/themes/dos/DosTheme.h"
 #include "fontIds.h"
@@ -357,6 +361,17 @@ void HomeActivity::loop() {
           LOG_ERR("HOME", "OOM: AnkiLibraryActivity");
         }
         break;
+      case HomeMenuItem::LINK:
+#ifdef UNITLINK_ESPNOW
+        if (UnitLinkService::get().running()) {
+          UnitLinkService::get().endAndRestart();  // both units end it and come back to this screen
+        } else if (auto activity = makeUniqueNoThrow<LinkActivity>(renderer, mappedInput)) {
+          startActivityForResult(std::move(activity), [this](const ActivityResult&) { requestUpdate(); });
+        } else {
+          LOG_ERR("HOME", "OOM: LinkActivity");
+        }
+#endif
+        break;
       case HomeMenuItem::SETTINGS_MENU:
         onSettingsOpen();
         break;
@@ -587,6 +602,14 @@ void HomeActivity::render(RenderLock&&) {
   std::vector<const char*> menuItems = {tr(STR_BROWSE_FILES), tr(STR_LIBRARY), tr(STR_ANKI), tr(STR_FILE_TRANSFER),
                                         tr(STR_SETTINGS_TITLE)};
   std::vector<UIIcon> menuIcons = {Folder, Library, Book, Transfer, Settings};
+  if (HOME_HAS_LINK) {
+#ifdef UNITLINK_ESPNOW
+    // Right under Anki: pair the two units, or end the pairing while it runs.
+    menuItems.insert(menuItems.begin() + 3,
+                     UnitLinkService::get().running() ? tr(STR_LINK_CANCEL) : tr(STR_LINK_UNIT));
+    menuIcons.insert(menuIcons.begin() + 3, Wifi);
+#endif
+  }
 
   if (hasLibrarySlot()) {
     menuItems.insert(menuItems.begin() + 2, hasPlugins ? tr(STR_PLUGINS) : tr(STR_OPDS_BROWSER));

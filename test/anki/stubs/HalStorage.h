@@ -103,6 +103,10 @@ class TestStorage {
       ++testProgressExists;
     return !testStorageOffline && std::filesystem::exists(testSdRoot / (path[0] == '/' ? path + 1 : path));
   }
+  bool remove(const char* path) {
+    if (testStorageOffline) return false;
+    return std::filesystem::remove(testSdRoot / (path[0] == '/' ? path + 1 : path));
+  }
   bool rename(const char* from, const char* to) {
     if (testStorageOffline) return false;
     std::filesystem::rename(testSdRoot / (from[0] == '/' ? from + 1 : from), testSdRoot / (to[0] == '/' ? to + 1 : to));
