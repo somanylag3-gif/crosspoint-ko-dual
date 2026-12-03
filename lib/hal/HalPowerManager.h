@@ -16,6 +16,9 @@ extern HalPowerManager powerManager;  // Singleton
 class HalPowerManager {
   int normalFreq = 0;  // MHz
   bool isLowPower = false;
+  volatile bool radioOn = false;  // see setRadioOn()
+  static constexpr int RADIO_MIN_FREQ = 80;  // MHz
+  int lowPowerFreq() const { return radioOn && LOW_POWER_FREQ < RADIO_MIN_FREQ ? RADIO_MIN_FREQ : LOW_POWER_FREQ; }
 
   mutable int _batteryCachedPercent = 0;         // Last read battery percentage (0-100)
   mutable unsigned long _batteryLastPollMs = 0;  // Timestamp of last battery read in milliseconds
@@ -37,6 +40,11 @@ class HalPowerManager {
 
   // Control CPU frequency for power saving
   void setPowerSaving(bool enabled);
+
+  // CrossPoint KO Dual: the ESP-NOW link radio is on. The Wi-Fi driver needs an 80 MHz clock; at the X4's 10 MHz
+  // power-saving speed it goes deaf and stops sending, so while the radio is on power saving stops at 80 MHz.
+  // Raises the clock at once if it is below that.
+  void setRadioOn(bool on);
 
   // Setup wake up GPIO and enter deep sleep
   // Should be called inside main loop() to handle the currentLockMode

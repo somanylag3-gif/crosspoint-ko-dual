@@ -2,6 +2,7 @@
 #include "HalEspNowLink.h"
 
 #include <Arduino.h>
+#include <HalPowerManager.h>
 #include <Logging.h>
 #include <WiFi.h>
 #include <esp_now.h>
@@ -108,6 +109,7 @@ void teardown(bool nowUp, bool wifiStarted, bool wifiInited) {
   if (wifiStarted) esp_wifi_stop();
   if (wifiInited) esp_wifi_deinit();
   freeRing();
+  powerManager.setRadioOn(false);
 }
 }  // namespace
 
@@ -143,6 +145,8 @@ bool HalEspNowLink::begin(uint8_t channel, size_t ringBytes) {
   refusedInARow = 0;
   lastRefusal = ESP_OK;
 
+  // Before the driver comes up: at the X4's 10 MHz power-saving clock it does not work.
+  powerManager.setRadioOn(true);
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   esp_err_t err = esp_wifi_init(&cfg);
   if (err != ESP_OK) {

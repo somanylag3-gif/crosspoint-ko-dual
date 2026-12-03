@@ -92,8 +92,8 @@ void HalPowerManager::setPowerSaving(bool enabled) {
 
   if (mode == None && enabled && !isLowPower) {
     LOG_DBG("PWR", "Going to low-power mode");
-    if (!setCpuFrequencyMhz(LOW_POWER_FREQ)) {
-      LOG_DBG("PWR", "Failed to set CPU frequency = %d MHz", LOW_POWER_FREQ);
+    if (!setCpuFrequencyMhz(lowPowerFreq())) {
+      LOG_DBG("PWR", "Failed to set CPU frequency = %d MHz", lowPowerFreq());
       xSemaphoreGive(modeMutex);
       return;
     }
@@ -110,6 +110,16 @@ void HalPowerManager::setPowerSaving(bool enabled) {
   }
 
   // Otherwise, no change needed
+  xSemaphoreGive(modeMutex);
+}
+
+void HalPowerManager::setRadioOn(bool on) {
+  radioOn = on;
+  if (!on || modeMutex == nullptr) return;
+  xSemaphoreTake(modeMutex, portMAX_DELAY);
+  if (getCpuFrequencyMhz() < RADIO_MIN_FREQ && !setCpuFrequencyMhz(RADIO_MIN_FREQ)) {
+    LOG_ERR("PWR", "Could not raise the CPU to %d MHz for the link radio", RADIO_MIN_FREQ);
+  }
   xSemaphoreGive(modeMutex);
 }
 
