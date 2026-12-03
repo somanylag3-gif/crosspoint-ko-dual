@@ -145,6 +145,7 @@ bool UnitLinkService::start(unitlink::Role role, GfxRenderer& renderer, bool rem
   config.sessionToken = esp_random() | 1u;  // the peer tells a restart of this unit from a link that only dropped
   announcedLayoutHash = config.layoutHash;
   session.start(config, millis());
+  traceLink(remember ? "started (new pairing)" : "started (saved pairing)");
   return true;
 }
 
@@ -448,6 +449,7 @@ void UnitLinkService::tick() {
     LOG_INF("LINK", "Status %d, reasons 0x%02x, rx %u B, tx %u B", static_cast<int>(session.status()),
             session.incompatibleReasons(), static_cast<unsigned>(link.bytesReceived()),
             static_cast<unsigned>(link.bytesSent()));
+    traceLink("status changed");
   }
   // CrossPoint KO Dual: what the link is doing, every 10 s, so a pair that stopped talking can be read from the log.
   constexpr unsigned long DIAG_MS = 10000;
@@ -460,6 +462,10 @@ void UnitLinkService::tick() {
             static_cast<unsigned>(link.bytesReceived()), static_cast<unsigned>(link.bytesSent()),
             static_cast<unsigned>(link.packetsDropped()), static_cast<unsigned>(link.sendFailures()),
             link.radioDown() ? 1 : 0);
+    if (session.status() != unitlink::Status::Linked && now - unlinkedTraceMs >= 60000) {
+      unlinkedTraceMs = now;
+      traceLink("not linked");
+    }
   }
   // Locked to an address that no longer answers while other packets keep arriving (a unit that was swapped, or a lock
   // saved from an earlier pairing): drop the lock, so the unit that is calling now becomes the partner.
@@ -469,6 +475,7 @@ void UnitLinkService::tick() {
     const uint32_t dropped = link.packetsDropped();
     if (link.peerLocked() && silent && dropped > droppedAtLastCheck + 5) {
       LOG_INF("LINK", "Locked peer %s silent, others calling: lock released", APP_STATE.linkPeer.c_str());
+      traceLink("lock released (locked peer silent, another calling)");
       link.unlockPeer();
       APP_STATE.linkPeer.clear();
       APP_STATE.saveToFile();  // the next partner found is locked and saved again below
@@ -509,6 +516,7 @@ void UnitLinkService::tick() {
       APP_STATE.linkPeer = hex;
       APP_STATE.saveToFile();
       LOG_INF("LINK", "Locked to peer %s", hex);
+      traceLink("locked to peer");
     }
   }
   // Nobody answers: set the receiver up again every few seconds, in case the cable was joined with the lines noisy.
@@ -517,7 +525,21 @@ void UnitLinkService::tick() {
   if ((status == unitlink::Status::Pairing || status == unitlink::Status::Lost) &&
       (now - session.lastHeardMs() >= DEAF_MS || link.radioDown()) && now - lastUartRestartMs >= DEAF_MS) {
     lastUartRestartMs = now;
+    if (link.radioDown()) traceLink("radio restart (radio down or sends refused)");
     link.restart();
+  }
+  // CrossPoint KO Dual: a radio that went deaf without counting as down (seen after waking from sleep, on either unit)
+  // is taken down and up again too, at growing intervals (10 s, then up to a minute) so a partner that is simply off
+  // does not keep the radio cycling.
+  if (status == unitlink::Status::Linked) {
+    deafRestartAfterMs = 10000;
+  } else if (now - session.lastHeardMs() >= deafRestartAfterMs && now - lastDeafRestartMs >= deafRestartAfterMs &&
+             !link.radioDown()) {
+    lastDeafRestartMs = now;
+    LOG_INF("LINK", "Nothing heard for %lus: restarting the radio", (now - session.lastHeardMs()) / 1000);
+    traceLink("radio restart (nothing heard)");
+    link.restart(/*evenIfUp=*/true);
+    deafRestartAfterMs = std::min<unsigned long>(deafRestartAfterMs * 2, 60000);
   }
   // Night mode and the frontlight follow the other unit; a change made here goes the other way. While a slider is
   // dragged the state moves continuously, so local changes are sent at most every DISPLAY_SEND_MS.
@@ -763,6 +785,48 @@ void UnitLinkService::traceEnd(const char* step) {
   text += line;
   Storage.writeFile(END_TRACE_PATH, String(text.c_str()));
   LOG_INF("LINK", "End trace: %s", line);
+}
+
+namespace {
+constexpr const char* LINK_LOG_PATH = "/.crosspoint/linklog.txt";
+constexpr const char* LINK_LOG_OLD_PATH = "/.crosspoint/linklog.old.txt";
+constexpr size_t LINK_LOG_MAX = 16 * 1024;  // then it becomes linklog.old.txt and a new file starts
+
+void formatMac(const uint8_t* mac, char* out) {
+  snprintf(out, 13, "%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+}  // namespace
+
+// CrossPoint KO Dual: one line per link event on the card, so a unit without a serial log (X4 Pro) can be checked over
+// USB after the fact. Written on status changes, radio restarts, lock changes and every minute while not linked.
+void UnitLinkService::traceLink(const char* why) {
+  const unsigned long now = millis();
+  char lock[13] = "-", self[13] = "-", refused[13] = "-";
+  uint8_t mac[6];
+  if (link.peerLocked()) snprintf(lock, sizeof(lock), "%s", APP_STATE.linkPeer.c_str());
+  if (link.localMac(mac)) formatMac(mac, self);
+  if (link.lastRefusedSender(mac)) formatMac(mac, refused);
+  char line[200];
+  const int len = snprintf(line, sizeof(line),
+                           "%llu up%lus %s: status %d reasons 0x%02x self %s lock %s heard %lus ago rx %u tx %u "
+                           "dropped %u fails %u down %d refused-from %s\n",
+                           static_cast<unsigned long long>(esp_rtc_get_time_us() / 1000), now / 1000, why,
+                           static_cast<int>(session.status()), session.incompatibleReasons(), self, lock,
+                           (now - session.lastHeardMs()) / 1000, static_cast<unsigned>(link.bytesReceived()),
+                           static_cast<unsigned>(link.bytesSent()), static_cast<unsigned>(link.packetsDropped()),
+                           static_cast<unsigned>(link.sendFailures()), link.radioDown() ? 1 : 0, refused);
+  if (len <= 0) return;
+  HalFile file = Storage.open(LINK_LOG_PATH, O_RDWR | O_CREAT);
+  if (!file) return;
+  if (file.size() > LINK_LOG_MAX) {
+    file.close();
+    Storage.remove(LINK_LOG_OLD_PATH);
+    Storage.rename(LINK_LOG_PATH, LINK_LOG_OLD_PATH);
+    file = Storage.open(LINK_LOG_PATH, O_RDWR | O_CREAT);
+    if (!file) return;
+  }
+  if (file.seek(file.size())) file.write(reinterpret_cast<const uint8_t*>(line), std::min<size_t>(len, sizeof(line) - 1));
+  file.close();
 }
 
 void UnitLinkService::traceBoot(const char* step, const bool last) {

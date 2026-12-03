@@ -1721,6 +1721,8 @@ void EpubReaderActivity::serviceLink() {
       borrowedFromSpine = -1;
       RenderLock lock;
       const int target = static_cast<int>(remote.page) + 1;
+      // A real turn on the left unit (not the same position sent again after a redraw) keeps this unit awake too.
+      if (remote.spine != currentSpineIndex || !section || section->currentPage != target) link.notePeerActivity();
       if (remote.spine == currentSpineIndex && section) {
         section->currentPage = target;
       } else {
@@ -1732,10 +1734,14 @@ void EpubReaderActivity::serviceLink() {
     }
   } else {
     unitlink::JumpRequest jump;
-    if (session.takeGoto(jump)) applyRemoteJump(jump);
+    if (session.takeGoto(jump)) {
+      link.notePeerActivity();  // used on the right unit: keeps this unit awake as a press here would
+      applyRemoteJump(jump);
+    }
     unitlink::KeyAction key;
     // One turn at a time: a turn already waiting would be overwritten by the next press, so the rest stay queued.
     while (pendingManualTurn == 0 && session.takeKey(key)) {
+      link.notePeerActivity();  // a press on the right unit keeps this unit awake as a press here would
       if (key == unitlink::KeyAction::ToggleBookmark) {
         addBookmark(/*pageDelta=*/1);  // the page the right unit shows
       } else {

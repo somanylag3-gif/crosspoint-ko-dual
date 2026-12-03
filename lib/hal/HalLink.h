@@ -17,8 +17,9 @@ class HalLink : public unitlink::Port {
   bool begin(unitlink::Role role);
   void end();
   bool active() const;
-  // Brings the radio back after it was taken down under the link.
-  void restart();
+  // Brings the radio back after it was taken down under the link. evenIfUp: also when it still counts as up (it has
+  // gone deaf: after a wake from sleep the radio was seen to stop receiving while every send still went out).
+  void restart(bool evenIfUp = false);
   // Waits until everything written has been sent (before the unit goes to sleep).
   void flush();
 
@@ -29,6 +30,8 @@ class HalLink : public unitlink::Port {
   void unlockPeer();
   bool peerLocked() const;
   bool lastSender(uint8_t* out) const;
+  bool lastRefusedSender(uint8_t* out) const;  // refused for not being the locked peer (diagnostics)
+  bool localMac(uint8_t* out) const;
   bool radioDown() const;
   int lastRssi() const;
   uint32_t lastRssiAgeMs() const;

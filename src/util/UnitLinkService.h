@@ -30,6 +30,14 @@ class UnitLinkService {
   void announceSleep();
   // True once if the other unit asked for sleep.
   bool takePeerSleep();
+  // The reader acted on the other unit's use (a page turned there, a press or jump sent from there): the auto-sleep
+  // timer here starts again, as for a press on this unit.
+  void notePeerActivity() { peerActivity = true; }
+  bool takePeerActivity() {
+    const bool was = peerActivity;
+    peerActivity = false;
+    return was;
+  }
   // The reader opened `epubPath`, or closed its book (empty path). The text layout is taken from the current settings.
   void setBook(const std::string& epubPath, const GfxRenderer& renderer);
   // Left unit: the bookmark file of `epubPath` was just written; the right unit gets a copy.
@@ -94,6 +102,8 @@ class UnitLinkService {
   // logged only right after an end.
   static void traceEnd(const char* step);
   static void traceBoot(const char* step, bool last = false);
+  // Link events into /.crosspoint/linklog.txt (status changes, radio restarts, lock changes, every minute unlinked).
+  void traceLink(const char* why);
 
   // Both units must derive the same ids from the same files and settings.
   static uint32_t bookIdFor(const std::string& epubPath);
@@ -149,6 +159,9 @@ class UnitLinkService {
   uint8_t settledKey = 0;
   uint8_t loggedStatusKey = 0xFF;  // last status written to the log
   unsigned long diagAtMs = 0;       // last diagnostics line
+  unsigned long deafRestartAfterMs = 10000;  // silence before the radio is restarted (doubles up to a minute)
+  unsigned long lastDeafRestartMs = 0;
+  unsigned long unlinkedTraceMs = 0;  // last "not linked" line in the card log
   uint32_t droppedAtLastCheck = 0;  // refused packets when the locked peer was last heard
   uint8_t pendingKey = 0;
   unsigned long pendingKeySince = 0;
@@ -180,4 +193,5 @@ class UnitLinkService {
   void announceLink();
   uint8_t ankiOpenSeq = 0;  // stopped for Anki's two-unit study; resumes after
   bool peerAskedSleep = false;
+  bool peerActivity = false;  // see notePeerActivity()
 };

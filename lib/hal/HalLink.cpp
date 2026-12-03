@@ -14,8 +14,8 @@ void HalLink::end() {
   radio.end();
 }
 bool HalLink::active() const { return radio.active(); }
-void HalLink::restart() {
-  if (!radio.active() || !radio.radioDown()) return;
+void HalLink::restart(const bool evenIfUp) {
+  if (!radio.active() || (!radio.radioDown() && !evenIfUp)) return;
   radio.end();
   radio.begin();
 }
@@ -26,6 +26,8 @@ void HalLink::lockPeer(const uint8_t* mac) { radio.lockPeer(mac); }
 void HalLink::unlockPeer() { radio.unlockPeer(); }
 bool HalLink::peerLocked() const { return radio.peerLocked(); }
 bool HalLink::lastSender(uint8_t* out) const { return radio.lastSender(out); }
+bool HalLink::lastRefusedSender(uint8_t* out) const { return radio.lastRefusedSender(out); }
+bool HalLink::localMac(uint8_t* out) const { return radio.localMac(out); }
 bool HalLink::radioDown() const { return radio.radioDown(); }
 int HalLink::lastRssi() const { return radio.lastRssi(); }
 uint32_t HalLink::lastRssiAgeMs() const { return radio.lastRssiAgeMs(); }
@@ -41,7 +43,7 @@ bool HalLink::isSupported() { return false; }
 bool HalLink::begin(unitlink::Role) { return false; }
 void HalLink::end() {}
 bool HalLink::active() const { return false; }
-void HalLink::restart() {}
+void HalLink::restart(bool) {}
 void HalLink::flush() {}
 uint32_t HalLink::bytesSent() const { return 0; }
 uint32_t HalLink::bytesReceived() const { return 0; }
@@ -49,6 +51,8 @@ void HalLink::lockPeer(const uint8_t*) {}
 void HalLink::unlockPeer() {}
 bool HalLink::peerLocked() const { return false; }
 bool HalLink::lastSender(uint8_t*) const { return false; }
+bool HalLink::lastRefusedSender(uint8_t*) const { return false; }
+bool HalLink::localMac(uint8_t*) const { return false; }
 bool HalLink::radioDown() const { return false; }
 int HalLink::lastRssi() const { return 0; }
 uint32_t HalLink::lastRssiAgeMs() const { return UINT32_MAX; }

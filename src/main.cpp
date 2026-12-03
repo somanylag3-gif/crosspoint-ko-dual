@@ -1250,7 +1250,9 @@ void loop() {
   static unsigned long lastActivityTime = millis();
   if (gpio.wasAnyPressed() || gpio.wasAnyReleased() || gpio.wasTouchActivity() || halTiltSensor.hadActivity() ||
       remoteActed ||
-      activityManager.preventAutoSleep()
+      // A page turned on the other unit of a linked pair counts as use here too: otherwise the unit not being touched
+      // falls asleep at its timeout and takes the other one with it.
+      UnitLinkService::get().takePeerActivity() || activityManager.preventAutoSleep()
 #ifdef CROSSPOINT_NO_SLEEP_ON_USB
       // Dev builds only (temporary): a USB-powered device stays awake for flashing and serial logs.
       || gpio.isUsbConnected()

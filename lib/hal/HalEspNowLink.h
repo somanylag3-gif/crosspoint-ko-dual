@@ -42,6 +42,8 @@ class HalEspNowLink : public unitlink::Port {
   bool peerLocked() const;
   // Address of the newest packet heard while no peer was locked.
   bool lastSender(uint8_t* out) const;
+  // The last sender whose packet was refused because another peer is locked (for the diagnostics log).
+  bool lastRefusedSender(uint8_t* out) const;
   // This unit's station MAC address.
   bool localMac(uint8_t* out) const;
 

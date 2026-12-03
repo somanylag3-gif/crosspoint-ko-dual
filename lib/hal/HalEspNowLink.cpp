@@ -26,6 +26,8 @@ uint8_t peerMac[ESP_NOW_ETH_ALEN] = {};
 bool peerIsLocked = false;
 uint8_t senderMac[ESP_NOW_ETH_ALEN] = {};
 bool haveSender = false;
+uint8_t refusedMac[ESP_NOW_ETH_ALEN] = {};  // last sender refused because another peer is locked (diagnostics)
+bool haveRefused = false;
 int rssiNow = 0;
 std::atomic<uint32_t> rssiAtMs{0};
 std::atomic<uint32_t> rssiSeq{0};
@@ -38,6 +40,9 @@ std::atomic<uint32_t> receivedBytes{0};
 std::atomic<uint32_t> dropped{0};
 std::atomic<uint32_t> sendFails{0};
 const char* errorStep = "";
+uint32_t refusedInARow = 0;  // esp_now_send() errors since the last accepted send (main task only)
+esp_err_t lastRefusal = ESP_OK;
+constexpr uint32_t REFUSED_BEFORE_RESTART = 10;
 
 // Runs on the Wi-Fi task. A packet that does not fit whole is dropped (the session resends), never cut in two.
 void onReceive(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
@@ -60,6 +65,9 @@ void onReceive(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
       rssiAtMs = millis();
       rssiSeq++;
     }
+  } else if (rxRing != nullptr) {
+    memcpy(refusedMac, info->src_addr, ESP_NOW_ETH_ALEN);
+    haveRefused = true;
   }
   portEXIT_CRITICAL(&rxLock);
   if (accepted) {
@@ -132,6 +140,8 @@ bool HalEspNowLink::begin(uint8_t channel, size_t ringBytes) {
   rssiSeq = 0;
   sendsInFlight = 0;
   radioBroken = false;
+  refusedInARow = 0;
+  lastRefusal = ESP_OK;
 
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   esp_err_t err = esp_wifi_init(&cfg);
@@ -214,6 +224,17 @@ bool HalEspNowLink::lastSender(uint8_t* out) const {
   return have;
 }
 
+bool HalEspNowLink::lastRefusedSender(uint8_t* out) const {
+  bool have = false;
+  portENTER_CRITICAL(&rxLock);
+  if (haveRefused && out != nullptr) {
+    memcpy(out, refusedMac, ESP_NOW_ETH_ALEN);
+    have = true;
+  }
+  portEXIT_CRITICAL(&rxLock);
+  return have;
+}
+
 bool HalEspNowLink::localMac(uint8_t* out) const {
   return out != nullptr && esp_wifi_get_mac(WIFI_IF_STA, out) == ESP_OK;
 }
@@ -240,8 +261,18 @@ size_t HalEspNowLink::write(const uint8_t* data, size_t len) {
   if (err != ESP_OK) {
     sendFails++;
     if (err == ESP_ERR_ESPNOW_NOT_INIT || err == ESP_ERR_ESPNOW_IF) radioBroken = true;
+    // CrossPoint KO Dual: seen on an X4 right after waking from sleep: every send refused at once (nothing sent,
+    // nothing heard) while the radio still counted as up, so it was never restarted. Refused sends in a row mean the
+    // radio is stuck; restart() then brings it down and up again.
+    if (++refusedInARow >= REFUSED_BEFORE_RESTART) radioBroken = true;
+    if (err != lastRefusal) {
+      lastRefusal = err;
+      LOG_ERR(TAG, "Send refused: %s (%d)", esp_err_to_name(err), static_cast<int>(err));
+    }
     return 0;
   }
+  refusedInARow = 0;
+  lastRefusal = ESP_OK;
   sendsInFlight++;
   sentBytes += static_cast<uint32_t>(len);
   return len;
